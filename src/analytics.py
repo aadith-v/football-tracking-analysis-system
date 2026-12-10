@@ -1,59 +1,81 @@
-"""Analytics state, Kalman smoothing, track stitching, and spatial pitch mapping."""
+"""Analytics state: CMC 2.0, dual-coord ball tracking, grass-masked teams, and calibrated metric stats."""
 
 from collections import deque
+from dataclasses import dataclass
 import math
 import cv2
 import numpy as np
 from sklearn.cluster import KMeans
 
+from camera_motion import CameraMotionResult, warp_point_3x3, warp_points_3x3
 from kalman import KalmanFilter2D
 from pitch_config import PITCH_POINTS
 
 
-class CameraMotionTracker:
-    """Fast (<1 ms on 4K) camera pan & scene-change tracker using strided thumbnails."""
+def extract_jersey_color_bgr(crop_bgr: np.ndarray) -> list[float] | None:
+    """Extract average BGR jersey color while masking out green pitch turf pixels."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return None
+    h, w = crop_bgr.shape[:2]
+    if h < 4 or w < 4:
+        return None
 
-    def __init__(self, stride: int = 16, motion_thresh: float = 11.0):
-        self.stride = max(4, stride)
-        self.motion_thresh = motion_thresh
-        self._prev_gray_f32: np.ndarray | None = None
-        self._pitch_ref_gray: np.ndarray | None = None
-        self.last_mad: float = 0.0
+    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+    # Standard grass turf hue in OpenCV HSV (0..179): ~35..85 with moderate saturation
+    grass_mask = (
+        (hsv[:, :, 0] >= 35)
+        & (hsv[:, :, 0] <= 85)
+        & (hsv[:, :, 1] >= 45)
+        & (hsv[:, :, 2] >= 35)
+    )
+    non_grass = (~grass_mask).astype(np.uint8) * 255
+    non_grass_ratio = float(np.count_nonzero(non_grass)) / float(h * w)
 
-    def step(self, frame_bgr: np.ndarray) -> tuple[float, float, bool]:
-        """Estimate frame-to-frame camera shift (dx, dy) in full-frame pixels and pitch-motion flag."""
-        thumb_bgr = frame_bgr[:: self.stride, :: self.stride]
-        gray_u8 = cv2.cvtColor(thumb_bgr, cv2.COLOR_BGR2GRAY)
-        gray_f32 = gray_u8.astype(np.float32)
+    if non_grass_ratio >= 0.22:
+        mean_bgr = cv2.mean(crop_bgr, mask=non_grass)
+        return [float(mean_bgr[0]), float(mean_bgr[1]), float(mean_bgr[2])]
 
-        dx, dy = 0.0, 0.0
-        if self._prev_gray_f32 is not None:
-            (shift_x, shift_y), response = cv2.phaseCorrelate(self._prev_gray_f32, gray_f32)
-            if response > 0.12:
-                dx = -float(shift_x) * self.stride
-                dy = -float(shift_y) * self.stride
-                if abs(dx) > frame_bgr.shape[1] * 0.25 or abs(dy) > frame_bgr.shape[0] * 0.25:
-                    dx, dy = 0.0, 0.0
-        self._prev_gray_f32 = gray_f32
+    # Fallback for green-kit teams: sample tight central torso core to minimize turf bleed
+    cy1, cy2 = int(h * 0.25), max(int(h * 0.25) + 1, int(h * 0.75))
+    cx1, cx2 = int(w * 0.25), max(int(w * 0.25) + 1, int(w * 0.75))
+    mean_bgr = cv2.mean(crop_bgr[cy1:cy2, cx1:cx2])
+    return [float(mean_bgr[0]), float(mean_bgr[1]), float(mean_bgr[2])]
 
-        pitch_moved = False
-        if self._pitch_ref_gray is None:
-            pitch_moved = True
-            self.last_mad = 255.0
-        else:
-            self.last_mad = float(cv2.absdiff(gray_u8, self._pitch_ref_gray).mean())
-            pitch_moved = self.last_mad >= self.motion_thresh
 
-        return dx, dy, pitch_moved
+@dataclass
+class BallState:
+    """Explicit separation of image-space vs pitch-space and real detection vs prediction."""
 
-    def update_pitch_reference(self, frame_bgr: np.ndarray):
-        """Record current frame thumbnail as the reference for pitch re-calibration."""
-        thumb_bgr = frame_bgr[:: self.stride, :: self.stride]
-        self._pitch_ref_gray = cv2.cvtColor(thumb_bgr, cv2.COLOR_BGR2GRAY)
+    image_pos: tuple[int, int] | None
+    predicted_image_pos: tuple[int, int] | None
+    pitch_pos: tuple[float, float] | None
+    is_real_detection: bool
+    is_airborne: bool
+    confidence: float
+    bbox: tuple[int, int, int, int] | None
+    det_conf: float
+
+
+def extract_dynamic_boxes(player_result, ball_result, conf_thresh: float = 0.25) -> list[tuple[int, int, int, int]]:
+    """Collect player/goalkeeper/referee/ball boxes so CMC masks out moving foreground objects."""
+    boxes_out: list[tuple[int, int, int, int]] = []
+    for res in (player_result, ball_result):
+        b = res.boxes
+        if b is None or len(b) == 0:
+            continue
+        xyxy = b.xyxy.cpu().numpy()
+        confs = b.conf.cpu().numpy()
+        for coords, c in zip(xyxy, confs):
+            if float(c) >= conf_thresh:
+                boxes_out.append((int(coords[0]), int(coords[1]), int(coords[2]), int(coords[3])))
+    return boxes_out
 
 
 class FootballAnalyticsState:
-    """Milestone 1 core: Kalman ball & pitch tracking, RANSAC/EMA homography, and ID stitching."""
+    """Holds dual-coordinate tracking, calibrated metric analytics, heatmaps, and telemetry."""
+
+    MAX_HUMAN_SPEED_MPS = 10.8  # ~38.9 km/h physical sprint ceiling
+    MIN_MOVE_SPEED_MPS = 0.40   # ~1.44 km/h noise deadband for stationary jitter
 
     def __init__(
         self,
@@ -61,7 +83,10 @@ class FootballAnalyticsState:
         frame_width: int = 3840,
         target_id: int = 25,
         ball_conf_thresh: float = 0.2,
-        player_conf_thresh: float = 0.5,
+        ball_gated_conf_thresh: float = 0.08,
+        player_conf_thresh: float = 0.40,
+        gk_conf_thresh: float = 0.35,
+        ref_conf_thresh: float = 0.45,
         kp_conf_thresh: float = 0.3,
         ball_jump_thresh: float | None = None,
         team_update_interval: int = 30,
@@ -71,22 +96,35 @@ class FootballAnalyticsState:
         self.frame_width = max(640, int(frame_width))
         self.target_id = target_id
         self.ball_conf_thresh = ball_conf_thresh
+        self.ball_gated_conf_thresh = ball_gated_conf_thresh
         self.player_conf_thresh = player_conf_thresh
+        self.gk_conf_thresh = gk_conf_thresh
+        self.ref_conf_thresh = ref_conf_thresh
         self.kp_conf_thresh = kp_conf_thresh
         self.ball_jump_thresh = (
             float(ball_jump_thresh)
             if ball_jump_thresh is not None
-            else max(45.0, self.frame_width * 0.025)
+            else max(50.0, self.frame_width * 0.03)
         )
         self.team_update_interval = max(1, team_update_interval)
         self.record_telemetry = record_telemetry
 
-        # Player analytics (pixel-based legacy counters preserved; pitch coords Kalman-smoothed)
+        # Legacy pixel-space tracking counters (preserved)
         self.player_positions: dict[int, tuple[int, int]] = {}
         self.total_distance: dict[int, float] = {}
         self.player_speed: dict[int, float] = {}
         self.player_paths: dict[int, deque] = {}
         self.heatmap_data: dict[int, dict[tuple[int, int], int]] = {}
+
+        # Milestone 2: Calibrated metric analytics (meters, km/h, thirds)
+        self.player_roles: dict[int, str] = {}
+        self.player_distance_m: dict[int, float] = {}
+        self.player_speed_kmh: dict[int, float] = {}
+        self.player_max_speed_kmh: dict[int, float] = {}
+        self._player_speed_samples: dict[int, list[float]] = {}
+        self._player_metric_window: dict[int, deque] = {}  # stores (frame_idx, spx, spy)
+        self.player_zone_frames: dict[int, list[int]] = {}  # [def, mid, att]
+        self._speed_window_len = max(4, int(round(self.fps * 0.25)))
 
         # Pitch-coordinate Kalman filters & tracklet stitching
         self._player_pitch_kf: dict[int, KalmanFilter2D] = {}
@@ -94,20 +132,23 @@ class FootballAnalyticsState:
         self._player_last_pitch: dict[int, tuple[float, float]] = {}
         self._id_remap: dict[int, int] = {}
 
-        # Team classification
+        # Grass-masked team classification
         self.player_colors: dict[int, list[float]] = {}
         self.player_teams: dict[int, int] = {}
         self._team_centers: np.ndarray | None = None
         self._last_kmeans_color_count = 0
 
-        # Ball Kalman tracking (camera-compensated)
+        # Dual-coordinate Ball Tracking
         self.ball_position: tuple[int, int] | None = None
-        self._ball_kf: KalmanFilter2D | None = None
+        self._ball_img_kf: KalmanFilter2D | None = None
+        self._ball_pitch_kf: KalmanFilter2D | None = None
         self._pending_ball: tuple[int, int] | None = None
         self._ball_missed_frames: int = 0
-        self._ball_streak: int = 0
-        self.ball_path: deque = deque(maxlen=28)
+        self._ball_is_airborne: bool = False
+        self.ball_path: deque = deque(maxlen=30)
+        self.ball_pitch_path: deque = deque(maxlen=40)
         self.ball_positions: list[tuple[int, int] | None] = []
+        self.last_ball_state: BallState | None = None
         self.total_frames = 0
         self.ball_detected_frames = 0
 
@@ -119,49 +160,18 @@ class FootballAnalyticsState:
         self.last_homography_inliers = 0
         self.last_homography_rmse = 0.0
         self.homography_status = "UNINITIALIZED"
+        self.last_cmc_result: CameraMotionResult | None = None
 
-        # 2D mini-pitch heatmap grid (68 x 105 cells -> 1m x 1m pitch resolution)
+        # 2D mini-pitch heatmaps (68 x 105 cells -> 1m x 1m pitch resolution)
         self.pitch_heatmap = np.zeros((68, 105), dtype=np.float32)
+        self.pitch_heatmap_team_a = np.zeros((68, 105), dtype=np.float32)
+        self.pitch_heatmap_team_b = np.zeros((68, 105), dtype=np.float32)
 
-        # Structured telemetry log (populated in full-accuracy Mode B)
+        # Structured telemetry log
         self.telemetry_frames: list[dict] = []
 
-    def apply_camera_compensation(self, dx: float, dy: float):
-        """Shift stored screen coordinates & Kalman position state by camera pan (dx, dy)."""
-        if abs(dx) < 0.25 and abs(dy) < 0.25:
-            return
-
-        if self._ball_kf is not None:
-            self._ball_kf.shift_position(dx, dy)
-        if self.ball_position is not None:
-            self.ball_position = (
-                int(round(self.ball_position[0] + dx)),
-                int(round(self.ball_position[1] + dy)),
-            )
-        if self._pending_ball is not None:
-            self._pending_ball = (
-                int(round(self._pending_ball[0] + dx)),
-                int(round(self._pending_ball[1] + dy)),
-            )
-
-        if self.ball_path:
-            shifted = deque(maxlen=self.ball_path.maxlen)
-            for pt in self.ball_path:
-                if pt is None:
-                    shifted.append(None)
-                else:
-                    shifted.append((int(round(pt[0] + dx)), int(round(pt[1] + dy))))
-            self.ball_path = shifted
-
-        target_path = self.player_paths.get(self.target_id)
-        if target_path:
-            shifted_p = deque(maxlen=target_path.maxlen)
-            for pt in target_path:
-                shifted_p.append((int(round(pt[0] + dx)), int(round(pt[1] + dy))))
-            self.player_paths[self.target_id] = shifted_p
-
-    def update_pitch(self, pitch_result, camera_mad: float = 0.0) -> tuple[bool, int]:
-        """Extract pitch keypoints and compute RANSAC + RMSE-gated smoothed homography."""
+    def evaluate_pitch_homography(self, pitch_result) -> tuple[np.ndarray | None, bool]:
+        """Estimate and strictly validate image->pitch homography against pitch landmarks."""
         image_points = []
         pitch_points = []
         keypoints_vis = []
@@ -194,91 +204,187 @@ class FootballAnalyticsState:
                 H = H / H[2, 2]
                 det = abs(float(np.linalg.det(H)))
                 if det > 1e-10:
-                    # Measure pitch-meter RMSE across RANSAC inliers
                     inlier_mask = mask.ravel().astype(bool)
                     proj = cv2.perspectiveTransform(
                         img_arr[inlier_mask].reshape(-1, 1, 2), H
                     ).reshape(-1, 2)
                     errs = np.linalg.norm(proj - pitch_arr[inlier_mask], axis=1)
                     rmse = float(np.sqrt(np.mean(errs ** 2)))
-
                     if rmse <= 2.2:
                         self.last_homography_inliers = inliers
                         self.last_homography_rmse = rmse
-                        if self.homography_matrix is None:
-                            self.homography_matrix = H
-                        else:
-                            # Smooth H when steady; adapt rapidly when camera pans
-                            alpha = 0.78 if camera_mad >= 3.5 else 0.35
-                            blended = (1.0 - alpha) * self.homography_matrix + alpha * H
-                            if abs(float(blended[2, 2])) > 1e-8:
-                                self.homography_matrix = blended / blended[2, 2]
-                            else:
-                                self.homography_matrix = H
-                        self.homography_status = f"H READY ({inliers}in/{rmse:.1f}m)"
-                        return True, inliers
+                        return H.astype(np.float64), True
+
+        return None, False
+
+    def commit_homography(
+        self,
+        H_new: np.ndarray | None,
+        valid_h: bool,
+        cmc: CameraMotionResult,
+    ):
+        """Update homography from landmarks or propagate via reliable 3x3 M_cam; invalidate on cuts."""
+        self.last_cmc_result = cmc
+
+        if cmc.is_camera_cut:
+            if valid_h and H_new is not None:
+                self.homography_matrix = H_new
+                self.homography_status = f"H RESET ({self.last_homography_inliers}in/{self.last_homography_rmse:.1f}m)"
+            else:
+                self.homography_matrix = None
+                self.homography_status = "H RESET (CUT)"
+            return
+
+        if valid_h and H_new is not None:
+            self.homography_matrix = H_new
+            self.homography_status = f"H READY ({self.last_homography_inliers}in/{self.last_homography_rmse:.1f}m)"
+            return
+
+        if self.homography_matrix is not None and cmc.reliable:
+            try:
+                M_inv = np.linalg.inv(cmc.transform_3x3)
+                H_prop = self.homography_matrix @ M_inv
+                if abs(float(H_prop[2, 2])) > 1e-8:
+                    self.homography_matrix = H_prop / H_prop[2, 2]
+                    self.homography_status = "H PROPAGATED"
+                    return
+            except np.linalg.LinAlgError:
+                pass
 
         if self.homography_matrix is not None:
             self.homography_status = "H CACHED"
         else:
             self.homography_status = "H SEARCHING"
-        return False, len(image_points)
 
-    def mark_pitch_cached(self):
-        """Update homography status when reusing a recent homography matrix."""
-        if self.homography_matrix is not None:
-            self.homography_status = "H CACHED"
+    def apply_camera_motion(self, cmc: CameraMotionResult):
+        """Apply exact 3x3 camera transform to image-space trackers & trails, or reset on camera cuts."""
+        if cmc.is_camera_cut:
+            self._ball_img_kf = None
+            self._ball_pitch_kf = None
+            self._pending_ball = None
+            self.ball_position = None
+            self._ball_missed_frames = 99
+            self.ball_path.clear()
+            self.ball_pitch_path.clear()
+            for p_path in self.player_paths.values():
+                p_path.clear()
+            return
+
+        if not cmc.reliable:
+            return
+
+        M = cmc.transform_3x3
+        if self._ball_img_kf is not None:
+            self._ball_img_kf.transform_3x3(M)
+        if self.ball_position is not None:
+            nx, ny = warp_point_3x3(M, self.ball_position)
+            self.ball_position = (int(round(nx)), int(round(ny)))
+        if self._pending_ball is not None:
+            px, py = warp_point_3x3(M, self._pending_ball)
+            self._pending_ball = (int(round(px)), int(round(py)))
+
+        if self.ball_path:
+            valid_pts = [(pt[0], pt[1]) for pt in self.ball_path if pt is not None]
+            flags = [pt[2] for pt in self.ball_path if pt is not None]
+            warped_pts = warp_points_3x3(M, valid_pts)
+            new_q = deque(maxlen=self.ball_path.maxlen)
+            w_iter = iter(zip(warped_pts, flags))
+            for item in self.ball_path:
+                if item is None:
+                    new_q.append(None)
+                else:
+                    (wx, wy), is_real = next(w_iter)
+                    new_q.append((wx, wy, is_real))
+            self.ball_path = new_q
+
+        target_path = self.player_paths.get(self.target_id)
+        if target_path:
+            warped_p = warp_points_3x3(M, list(target_path))
+            self.player_paths[self.target_id] = deque(warped_p, maxlen=target_path.maxlen)
+
+    def _project_point_to_pitch(self, x: float, y: float) -> tuple[float, float] | None:
+        """Project single image point to pitch coordinates (meters) using current homography."""
+        if self.homography_matrix is None:
+            return None
+        pt = np.array([[[x, y]]], dtype=np.float32)
+        proj = cv2.perspectiveTransform(pt, self.homography_matrix)[0][0]
+        px, py = float(proj[0]), float(proj[1])
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return None
+        return px, py
 
     def process_ball(
-        self, ball_result, frame_height: int = 2160
-    ) -> tuple[int, int, int, int, float] | None:
-        """Kalman-predicted, velocity-gated, camera-compensated ball tracking."""
-        ball_draw_info = None
-        chosen_cand = None
+        self,
+        ball_result,
+        player_result=None,
+        player_names: dict[int, str] | None = None,
+        frame_height: int = 2160,
+    ) -> BallState:
+        """Dual-detector (ball_model + player_model ball class) Kalman tracking in image & pitch space."""
         min_y_crowd = int(frame_height * 0.16)
+        chosen_cand = None
 
-        # Advance Kalman prediction before matching
-        pred_pos = None
-        if self._ball_kf is not None:
-            pred_pos = self._ball_kf.predict(dt=1.0, damping=0.95)
+        pred_img = None
+        if self._ball_img_kf is not None:
+            pred_img = self._ball_img_kf.predict(dt=1.0, damping=0.95)
 
+        pred_pitch = None
+        if self._ball_pitch_kf is not None:
+            pred_pitch = self._ball_pitch_kf.predict(dt=1.0, damping=0.96)
+
+        candidates: list[tuple[int, int, int, int, int, int, float, int]] = []
         boxes = ball_result.boxes
-        candidates: list[tuple[int, int, int, int, int, int, float]] = []
         if boxes is not None and len(boxes) > 0:
             xyxy = boxes.xyxy.cpu().numpy()
             confs = boxes.conf.cpu().numpy()
             for box_coords, conf in zip(xyxy, confs):
                 c = float(conf)
-                if c < self.ball_conf_thresh:
+                if c < self.ball_gated_conf_thresh:
                     continue
                 x1, y1, x2, y2 = map(int, box_coords)
                 cx = (x1 + x2) // 2
                 cy = (y1 + y2) // 2
                 if cy < min_y_crowd:
                     continue
-                candidates.append((x1, y1, x2, y2, cx, cy, c))
+                candidates.append((x1, y1, x2, y2, cx, cy, c, 0))
 
-            # Optional pitch-bounds sanity filter to drop distant crowd/ad-board artifacts
-            if candidates and self.homography_matrix is not None:
-                pts_b = np.asarray(
-                    [[c[4], c[5]] for c in candidates], dtype=np.float32
-                ).reshape(-1, 1, 2)
-                proj_b = cv2.perspectiveTransform(pts_b, self.homography_matrix)
-                on_pitch = []
-                for cand, pr in zip(candidates, proj_b):
-                    px, py = float(pr[0][0]), float(pr[0][1])
-                    if -6.0 <= px <= 111.0 and -6.0 <= py <= 74.0:
-                        on_pitch.append(cand)
-                if on_pitch:
-                    candidates = on_pitch
+        if player_result is not None and player_result.boxes is not None and len(player_result.boxes) > 0:
+            pb = player_result.boxes
+            p_xyxy = pb.xyxy.cpu().numpy()
+            p_confs = pb.conf.cpu().numpy()
+            p_cls = pb.cls.cpu().numpy().astype(int)
+            for box_coords, conf, cls_id in zip(p_xyxy, p_confs, p_cls):
+                lbl = (player_names or {}).get(int(cls_id), "").lower()
+                if lbl != "ball":
+                    continue
+                c = float(conf)
+                if c < 0.15:
+                    continue
+                x1, y1, x2, y2 = map(int, box_coords)
+                cx = (x1 + x2) // 2
+                cy = (y1 + y2) // 2
+                if cy < min_y_crowd:
+                    continue
+                candidates.append((x1, y1, x2, y2, cx, cy, c, 1))
+
+        if candidates and self.homography_matrix is not None:
+            pts_b = np.asarray([[c[4], c[5]] for c in candidates], dtype=np.float32).reshape(-1, 1, 2)
+            proj_b = cv2.perspectiveTransform(pts_b, self.homography_matrix)
+            filtered = []
+            for cand, pr in zip(candidates, proj_b):
+                px, py = float(pr[0][0]), float(pr[0][1])
+                if (-6.0 <= px <= 111.0 and -6.0 <= py <= 74.0) or cand[6] >= 0.55:
+                    filtered.append(cand)
+            if filtered:
+                candidates = filtered
 
         if candidates:
-            if pred_pos is not None and self._ball_missed_frames <= 7:
+            if pred_img is not None and self._ball_missed_frames <= 6:
                 max_gate = self.ball_jump_thresh * (1.0 + 0.45 * self._ball_missed_frames)
                 best_score = -1e9
                 for cand in candidates:
-                    _, _, _, _, cx, cy, c = cand
-                    d_pred = math.hypot(cx - pred_pos[0], cy - pred_pos[1])
+                    _, _, _, _, cx, cy, c, src = cand
+                    d_pred = math.hypot(cx - pred_img[0], cy - pred_img[1])
                     d_last = (
                         math.hypot(cx - self.ball_position[0], cy - self.ball_position[1])
                         if self.ball_position is not None
@@ -286,132 +392,176 @@ class FootballAnalyticsState:
                     )
                     d = min(d_pred, d_last)
                     if d <= max_gate:
-                        score = c * 100.0 - d * 0.8
+                        consensus = any(
+                            other[7] != src and math.hypot(cx - other[4], cy - other[5]) <= 35.0
+                            for other in candidates
+                        )
+                        if c < self.ball_conf_thresh and not consensus and d > max_gate * 0.65:
+                            continue
+                        score = c * 100.0 - d * 0.8 + (25.0 if consensus else 0.0) - (5.0 if src == 1 else 0.0)
                         if score > best_score:
                             best_score = score
                             chosen_cand = cand
                 if chosen_cand is not None:
                     self._pending_ball = None
             else:
-                # Re-acquire cleanly after prolonged loss: require 2-frame consistency or high confidence
-                if self._pending_ball is not None:
-                    best_d = 1e9
-                    for cand in candidates:
-                        _, _, _, _, cx, cy, _ = cand
-                        d = math.hypot(cx - self._pending_ball[0], cy - self._pending_ball[1])
-                        if d <= self.ball_jump_thresh * 1.5 and d < best_d:
-                            best_d = d
-                            chosen_cand = cand
-                    if chosen_cand is not None:
-                        self._pending_ball = None
-                        self._ball_kf = None
-                        self.ball_path.clear()
+                strong_cands = [c for c in candidates if c[6] >= self.ball_conf_thresh]
+                strong_cands.sort(key=lambda item: item[6], reverse=True)
+                if strong_cands:
+                    if self._pending_ball is not None:
+                        best_d = 1e9
+                        for cand in strong_cands:
+                            d = math.hypot(cand[4] - self._pending_ball[0], cand[5] - self._pending_ball[1])
+                            if d <= self.ball_jump_thresh * 1.4 and d < best_d:
+                                best_d = d
+                                chosen_cand = cand
+                        if chosen_cand is not None:
+                            self._pending_ball = None
+                            self._ball_img_kf = None
+                            self._ball_pitch_kf = None
+                            self.ball_path.clear()
+                            self.ball_pitch_path.clear()
+                        else:
+                            self._pending_ball = (strong_cands[0][4], strong_cands[0][5])
                     else:
-                        self._pending_ball = (candidates[0][4], candidates[0][5])
-                else:
-                    c0 = candidates[0]
-                    if c0[6] >= 0.55:
-                        chosen_cand = c0
-                        self._ball_kf = None
-                        self.ball_path.clear()
-                    else:
-                        self._pending_ball = (c0[4], c0[5])
+                        c0 = strong_cands[0]
+                        if c0[6] >= 0.50:
+                            chosen_cand = c0
+                            self._ball_img_kf = None
+                            self._ball_pitch_kf = None
+                            self.ball_path.clear()
+                            self.ball_pitch_path.clear()
+                        else:
+                            self._pending_ball = (c0[4], c0[5])
 
         if chosen_cand is not None:
-            bx1, by1, bx2, by2, cx, cy, c = chosen_cand
-            if self._ball_kf is None:
-                self._ball_kf = KalmanFilter2D(
-                    cx, cy, process_noise=18.0, measurement_noise=6.0
-                )
-                smooth_x, smooth_y = float(cx), float(cy)
+            bx1, by1, bx2, by2, cx, cy, det_conf, _ = chosen_cand
+            if self._ball_img_kf is None:
+                self._ball_img_kf = KalmanFilter2D(cx, cy, process_noise=16.0, measurement_noise=6.0)
+                ix, iy = float(cx), float(cy)
             else:
-                smooth_x, smooth_y = self._ball_kf.update(cx, cy)
+                ix, iy = self._ball_img_kf.update(cx, cy)
 
-            smooth_pos = (int(round(smooth_x)), int(round(smooth_y)))
-            ball_draw_info = (bx1, by1, bx2, by2, c)
-
-            # Bridge brief 1-3 frame occlusion smoothly using Kalman path
-            if (
-                1 <= self._ball_missed_frames <= 3
-                and self.ball_position is not None
-                and self.ball_path
-                and self.ball_path[-1] is not None
-            ):
-                gap = self._ball_missed_frames
-                sx, sy = self.ball_position
-                for g in range(1, gap + 1):
-                    t = g / (gap + 1)
-                    self.ball_path.append(
-                        (
-                            int(round(sx + (smooth_pos[0] - sx) * t)),
-                            int(round(sy + (smooth_pos[1] - sy) * t)),
-                        )
-                    )
-
-            self.ball_position = smooth_pos
+            img_pos = (int(round(ix)), int(round(iy)))
+            self.ball_position = img_pos
             self._ball_missed_frames = 0
-            self._ball_streak += 1
-            self.ball_path.append(smooth_pos)
-            self.ball_positions.append(smooth_pos)
             self.ball_detected_frames += 1
+            self.ball_positions.append(img_pos)
+            self.ball_path.append((img_pos[0], img_pos[1], True))
+
+            raw_pitch = self._project_point_to_pitch(ix, iy)
+            pitch_pos = None
+            is_airborne = False
+            if raw_pitch is not None:
+                rpx, rpy = raw_pitch
+                on_field = 0.0 <= rpx < 105.0 and 0.0 <= rpy < 68.0
+                if on_field:
+                    max_ground_step_m = max(2.8, (45.0 / self.fps) * 2.5)
+                    if pred_pitch is not None:
+                        step_m = math.hypot(rpx - pred_pitch[0], rpy - pred_pitch[1])
+                        if step_m <= max_ground_step_m:
+                            spx, spy = self._ball_pitch_kf.update(rpx, rpy)
+                            pitch_pos = (min(104.9, max(0.0, spx)), min(67.9, max(0.0, spy)))
+                            self.ball_pitch_path.append(pitch_pos)
+                        else:
+                            is_airborne = True
+                            self._ball_pitch_kf = None
+                    else:
+                        self._ball_pitch_kf = KalmanFilter2D(rpx, rpy, process_noise=0.4, measurement_noise=0.6)
+                        pitch_pos = (rpx, rpy)
+                        self.ball_pitch_path.append(pitch_pos)
+                else:
+                    is_airborne = True
+                    self._ball_pitch_kf = None
+
+            self._ball_is_airborne = is_airborne
+            state = BallState(
+                image_pos=img_pos,
+                predicted_image_pos=(int(round(pred_img[0])), int(round(pred_img[1]))) if pred_img else img_pos,
+                pitch_pos=pitch_pos,
+                is_real_detection=True,
+                is_airborne=is_airborne,
+                confidence=round(min(1.0, det_conf), 3),
+                bbox=(bx1, by1, bx2, by2),
+                det_conf=det_conf,
+            )
         else:
             self._ball_missed_frames += 1
-            self._ball_streak = 0
             self.ball_positions.append(None)
-            # Coast visually for up to 3 frames on Kalman prediction, then clear if lost longer
-            if (
-                self._ball_kf is not None
-                and self._ball_missed_frames <= 3
-                and self.ball_path
-            ):
-                px, py = self._ball_kf.position
-                coast_pos = (int(round(px)), int(round(py)))
-                self.ball_position = coast_pos
-                self.ball_path.append(coast_pos)
-            elif self._ball_missed_frames > 6:
+
+            pred_int = None
+            pitch_pred = None
+            conf = 0.0
+            if self._ball_img_kf is not None and self._ball_missed_frames <= 5 and pred_img is not None:
+                pred_int = (int(round(pred_img[0])), int(round(pred_img[1])))
+                self.ball_position = pred_int
+                conf = round(max(0.1, 0.75 * (0.78 ** self._ball_missed_frames)), 3)
+                if not self._ball_is_airborne and pred_pitch is not None:
+                    px, py = pred_pitch
+                    if 0.0 <= px < 105.0 and 0.0 <= py < 68.0:
+                        pitch_pred = (px, py)
+                if self.ball_path and self.ball_path[-1] is not None:
+                    self.ball_path.append(None)
+            else:
                 self.ball_position = None
-                self._ball_kf = None
-                self.ball_path.clear()
+                self._ball_img_kf = None
+                self._ball_pitch_kf = None
+                self._ball_is_airborne = False
+                if self._ball_missed_frames > 8:
+                    self.ball_path.clear()
+                    self.ball_pitch_path.clear()
+
+            state = BallState(
+                image_pos=pred_int,
+                predicted_image_pos=pred_int,
+                pitch_pos=pitch_pred,
+                is_real_detection=False,
+                is_airborne=self._ball_is_airborne,
+                confidence=conf,
+                bbox=None,
+                det_conf=0.0,
+            )
 
         if len(self.ball_positions) >= 3:
             p1, p2, p3 = self.ball_positions[-3:]
             if p1 is not None and p2 is None and p3 is not None:
                 self.ball_positions[-2] = ((p1[0] + p3[0]) // 2, (p1[1] + p3[1]) // 2)
 
-        return ball_draw_info
+        self.last_ball_state = state
+        return state
 
     def _resolve_track_id(
         self,
         raw_id: int,
+        role: str,
         frame_index: int,
         pitch_xy: tuple[float, float] | None,
         color_bgr: list[float] | None,
         used_ids_this_frame: set[int],
     ) -> int:
-        """Stitch fragmented ByteTrack IDs using pitch proximity + jersey color similarity."""
+        """Stitch fragmented ByteTrack IDs using role, pitch proximity, and jersey similarity."""
         if raw_id in self._id_remap:
             mapped = self._id_remap[raw_id]
             if mapped not in used_ids_this_frame:
                 return mapped
 
-        # If this raw_id is genuinely new and we have pitch coordinates, search lost tracks
         if (
             raw_id not in self.player_positions
             and pitch_xy is not None
-            and color_bgr is not None
         ):
             best_tid = None
             best_score = 1e9
             px, py = pitch_xy
-            c_arr = np.asarray(color_bgr, dtype=np.float32)
+            c_arr = np.asarray(color_bgr, dtype=np.float32) if color_bgr is not None else None
 
             for old_tid, last_frame in self._player_last_seen.items():
                 gap = frame_index - last_frame
                 if gap < 2 or gap > 120 or old_tid in used_ids_this_frame:
                     continue
+                if self.player_roles.get(old_tid) != role:
+                    continue
                 old_pitch = self._player_last_pitch.get(old_tid)
-                old_col = self.player_colors.get(old_tid)
-                if old_pitch is None or old_col is None:
+                if old_pitch is None:
                     continue
 
                 dt_s = gap / self.fps
@@ -420,11 +570,16 @@ class FootballAnalyticsState:
                 if dist_m > max_sprint_m:
                     continue
 
-                col_dist = float(np.linalg.norm(c_arr - np.asarray(old_col, dtype=np.float32)))
-                if col_dist > 50.0:
-                    continue
+                col_penalty = 0.0
+                if role == "player" and c_arr is not None:
+                    old_col = self.player_colors.get(old_tid)
+                    if old_col is not None:
+                        col_dist = float(np.linalg.norm(c_arr - np.asarray(old_col, dtype=np.float32)))
+                        if col_dist > 55.0:
+                            continue
+                        col_penalty = col_dist * 0.05
 
-                score = dist_m + col_dist * 0.05
+                score = dist_m + col_penalty
                 if score < best_score:
                     best_score = score
                     best_tid = old_tid
@@ -435,21 +590,87 @@ class FootballAnalyticsState:
 
         return raw_id
 
+    def _update_metric_analytics(
+        self,
+        track_id: int,
+        frame_index: int,
+        spx: float,
+        spy: float,
+        team_id: int | None,
+    ):
+        """Update calibrated distance (m), speed (km/h), zones, and team heatmaps."""
+        if track_id not in self.player_distance_m:
+            self.player_distance_m[track_id] = 0.0
+            self.player_speed_kmh[track_id] = 0.0
+            self.player_max_speed_kmh[track_id] = 0.0
+            self._player_speed_samples[track_id] = []
+            self._player_metric_window[track_id] = deque(maxlen=self._speed_window_len)
+            self.player_zone_frames[track_id] = [0, 0, 0]
+
+        win = self._player_metric_window[track_id]
+        win.append((frame_index, spx, spy))
+
+        # Zone occupancy (Defensive < 35m, Middle 35..70m, Attacking >= 70m)
+        z_idx = 0 if spx < 35.0 else (1 if spx < 70.0 else 2)
+        self.player_zone_frames[track_id][z_idx] += 1
+
+        # Compute speed over ~0.25s window to suppress 1-frame jitter while remaining responsive
+        if len(win) >= 2:
+            f0, x0, y0 = win[0]
+            df = frame_index - f0
+            if 1 <= df <= self._speed_window_len * 2:
+                dt_s = df / self.fps
+                disp_m = math.hypot(spx - x0, spy - y0)
+                raw_mps = disp_m / dt_s
+
+                if raw_mps <= self.MAX_HUMAN_SPEED_MPS:
+                    if raw_mps < self.MIN_MOVE_SPEED_MPS:
+                        eff_mps = 0.0
+                    else:
+                        eff_mps = raw_mps
+                        # Integrate incremental frame distance cleanly using smoothed speed
+                        prev_f, prev_x, prev_y = win[-2]
+                        if frame_index - prev_f <= 3:
+                            step_m = math.hypot(spx - prev_x, spy - prev_y)
+                            if step_m <= self.MAX_HUMAN_SPEED_MPS * ((frame_index - prev_f) / self.fps) * 1.15:
+                                self.player_distance_m[track_id] += step_m
+
+                    inst_kmh = eff_mps * 3.6
+                    prev_kmh = self.player_speed_kmh[track_id]
+                    smooth_kmh = 0.7 * prev_kmh + 0.3 * inst_kmh
+                    self.player_speed_kmh[track_id] = smooth_kmh
+                    if len(win) >= min(4, self._speed_window_len):
+                        self._player_speed_samples[track_id].append(smooth_kmh)
+                        if smooth_kmh > self.player_max_speed_kmh[track_id]:
+                            self.player_max_speed_kmh[track_id] = smooth_kmh
+
+        # Accumulate combined & team pitch heatmaps
+        ix, iy = int(spx), int(spy)
+        self.pitch_heatmap[iy, ix] += 0.35
+        if team_id == 0:
+            self.pitch_heatmap_team_a[iy, ix] += 0.45
+        elif team_id == 1:
+            self.pitch_heatmap_team_b[iy, ix] += 0.45
+
     def process_players(
         self,
         frame_bgr: np.ndarray,
         player_result,
         player_names: dict[int, str],
         frame_index: int,
+        ball_state: BallState | None = None,
     ) -> tuple[
         list[dict],
         list[tuple[int, int, int, int | None]],
         tuple[int, int] | None,
     ]:
-        """Extract tracked players once, stitch IDs, Kalman-smooth pitch coords, and log telemetry."""
+        """Extract players/GKs/refs, stitch IDs, update metric stats & heatmaps, and log telemetry."""
         self.total_frames += 1
         frame_h, frame_w = frame_bgr.shape[:2]
-        self.pitch_heatmap *= 0.985
+
+        self.pitch_heatmap *= 0.992
+        self.pitch_heatmap_team_a *= 0.992
+        self.pitch_heatmap_team_b *= 0.992
 
         boxes = player_result.boxes
         raw_entries = []
@@ -464,8 +685,17 @@ class FootballAnalyticsState:
             for box_coords, conf, cls_id, raw_id in zip(
                 xyxy_arr, confs_arr, cls_arr, ids_arr
             ):
-                label = player_names.get(int(cls_id), "")
-                if label != "player" or conf < self.player_conf_thresh:
+                label = player_names.get(int(cls_id), "").lower()
+                if label == "player":
+                    if conf < self.player_conf_thresh:
+                        continue
+                elif label == "goalkeeper":
+                    if conf < self.gk_conf_thresh:
+                        continue
+                elif label == "referee":
+                    if conf < self.ref_conf_thresh:
+                        continue
+                else:
                     continue
 
                 x1, y1, x2, y2 = (
@@ -481,13 +711,13 @@ class FootballAnalyticsState:
                 cy = (y1 + y2) // 2
                 foot_pos = (cx, y2)
 
-                cw, ch = x2 - x1, y2 - y1
-                jy1, jy2 = y1 + int(ch * 0.2), y1 + int(ch * 0.5)
-                jx1, jx2 = x1 + int(cw * 0.2), x1 + int(cw * 0.8)
                 color_bgr = None
-                if jy2 > jy1 and jx2 > jx1:
-                    avg_bgr = cv2.mean(frame_bgr[jy1:jy2, jx1:jx2])
-                    color_bgr = [avg_bgr[0], avg_bgr[1], avg_bgr[2]]
+                if label == "player":
+                    cw, ch = x2 - x1, y2 - y1
+                    jy1, jy2 = y1 + int(ch * 0.18), y1 + int(ch * 0.52)
+                    jx1, jx2 = x1 + int(cw * 0.22), x1 + int(cw * 0.78)
+                    if jy2 > jy1 and jx2 > jx1:
+                        color_bgr = extract_jersey_color_bgr(frame_bgr[jy1:jy2, jx1:jx2])
 
                 raw_entries.append(
                     {
@@ -501,37 +731,18 @@ class FootballAnalyticsState:
                 )
                 raw_centers.append([cx, y2])
 
-        # Batched homography projection BEFORE ID stitching so stitcher uses pitch meters
         projected_pitch: list[tuple[float, float] | None] = [None] * len(raw_entries)
-        pitch_ball: tuple[int, int] | None = None
-        ball_pitch_xy: tuple[float, float] | None = None
-
-        if self.homography_matrix is not None:
-            pts_list = list(raw_centers)
-            has_live_ball = self.ball_position is not None and self._ball_missed_frames == 0
-            if has_live_ball:
-                pts_list.append([self.ball_position[0], self.ball_position[1]])
-
-            if pts_list:
-                pts_arr = np.asarray(pts_list, dtype=np.float32).reshape(-1, 1, 2)
-                projected = cv2.perspectiveTransform(pts_arr, self.homography_matrix)
-                for i in range(len(raw_entries)):
-                    px = float(projected[i][0][0])
-                    py = float(projected[i][0][1])
-                    if -2.0 <= px <= 107.0 and -2.0 <= py <= 70.0:
-                        projected_pitch[i] = (
-                            min(104.9, max(0.0, px)),
-                            min(67.9, max(0.0, py)),
-                        )
-                if has_live_ball:
-                    bx = float(projected[-1][0][0])
-                    by = float(projected[-1][0][1])
-                    if 0.0 <= bx < 105.0 and 0.0 <= by < 68.0:
-                        ball_pitch_xy = (round(bx, 3), round(by, 3))
-                        pitch_ball = (
-                            int(20.0 + bx * (1010.0 / 105.0)),
-                            int(20.0 + by * (640.0 / 68.0)),
-                        )
+        if self.homography_matrix is not None and raw_centers:
+            pts_arr = np.asarray(raw_centers, dtype=np.float32).reshape(-1, 1, 2)
+            projected = cv2.perspectiveTransform(pts_arr, self.homography_matrix)
+            for i in range(len(raw_entries)):
+                px = float(projected[i][0][0])
+                py = float(projected[i][0][1])
+                if -2.0 <= px <= 107.0 and -2.0 <= py <= 70.0:
+                    projected_pitch[i] = (
+                        min(104.9, max(0.0, px)),
+                        min(67.9, max(0.0, py)),
+                    )
 
         players_data = []
         pitch_players: list[tuple[int, int, int, int | None]] = []
@@ -539,17 +750,30 @@ class FootballAnalyticsState:
         telemetry_players = []
 
         for entry, raw_pitch_xy in zip(raw_entries, projected_pitch):
+            role = entry["label"]
             track_id = self._resolve_track_id(
                 entry["raw_id"],
+                role,
                 frame_index,
                 raw_pitch_xy,
                 entry["color"],
                 used_ids_this_frame,
             )
             used_ids_this_frame.add(track_id)
+            self.player_roles[track_id] = role
 
-            if entry["color"] is not None:
-                self.player_colors[track_id] = entry["color"]
+            # EMA-update grass-masked jersey color for outfield players
+            if role == "player" and entry["color"] is not None:
+                if track_id in self.player_colors:
+                    old_c = self.player_colors[track_id]
+                    new_c = entry["color"]
+                    self.player_colors[track_id] = [
+                        0.7 * old_c[0] + 0.3 * new_c[0],
+                        0.7 * old_c[1] + 0.3 * new_c[1],
+                        0.7 * old_c[2] + 0.3 * new_c[2],
+                    ]
+                else:
+                    self.player_colors[track_id] = entry["color"]
 
             new_center = entry["center"]
             foot_pos = entry["foot"]
@@ -572,8 +796,9 @@ class FootballAnalyticsState:
 
             self._player_last_seen[track_id] = frame_index
 
-            # Kalman-smooth pitch coordinates for Mini-Pitch stability
             smooth_pitch_xy = None
+            team_code = -1 if role == "goalkeeper" else (-2 if role == "referee" else self.player_teams.get(track_id))
+
             if raw_pitch_xy is not None:
                 px, py = raw_pitch_xy
                 kf = self._player_pitch_kf.get(track_id)
@@ -583,7 +808,6 @@ class FootballAnalyticsState:
                     spx, spy = px, py
                 else:
                     pred_px, pred_py = kf.predict(dt=1.0, damping=0.92)
-                    # Spike gate: reject sudden homography glitches (>3.5m in 1 frame)
                     if math.hypot(px - pred_px, py - pred_py) <= 3.5:
                         spx, spy = kf.update(px, py)
                     else:
@@ -594,33 +818,37 @@ class FootballAnalyticsState:
                 smooth_pitch_xy = (round(spx, 3), round(spy, 3))
                 self._player_last_pitch[track_id] = (spx, spy)
 
+                self._update_metric_analytics(track_id, frame_index, spx, spy, team_code if role == "player" else None)
+
                 draw_x = int(20.0 + spx * (1010.0 / 105.0))
                 draw_y = int(20.0 + spy * (640.0 / 68.0))
-                pitch_players.append(
-                    (draw_x, draw_y, track_id, self.player_teams.get(track_id))
-                )
-                self.pitch_heatmap[int(spy), int(spx)] += 0.35
+                pitch_players.append((draw_x, draw_y, track_id, team_code))
 
             players_data.append(
                 {
                     "track_id": track_id,
-                    "label": entry["label"],
+                    "label": role,
                     "bbox": entry["bbox"],
                     "center": new_center,
                     "foot": foot_pos,
+                    "speed_kmh": round(self.player_speed_kmh.get(track_id, 0.0), 1),
+                    "distance_m": round(self.player_distance_m.get(track_id, 0.0), 1),
                 }
             )
             if self.record_telemetry:
                 telemetry_players.append(
                     {
                         "id": track_id,
-                        "team": self.player_teams.get(track_id),
+                        "role": role,
+                        "team": self.player_teams.get(track_id) if role == "player" else None,
                         "bbox": list(entry["bbox"]),
                         "pitch_xy": list(smooth_pitch_xy) if smooth_pitch_xy else None,
+                        "speed_kmh": round(self.player_speed_kmh.get(track_id, 0.0), 2),
+                        "distance_m": round(self.player_distance_m.get(track_id, 0.0), 2),
                     }
                 )
 
-        # Team classification via K-Means (periodic + immediate nearest-centroid for new IDs)
+        # Team classification via K-Means (outfield players only, grass-masked colors)
         n_colors = len(self.player_colors)
         if n_colors >= 4 and (
             frame_index % self.team_update_interval == 0
@@ -630,6 +858,8 @@ class FootballAnalyticsState:
             self._update_teams()
         elif self._team_centers is not None:
             for p_info in players_data:
+                if p_info["label"] != "player":
+                    continue
                 tid = p_info["track_id"]
                 if tid not in self.player_teams and tid in self.player_colors:
                     col = np.asarray(self.player_colors[tid], dtype=np.float32)
@@ -637,15 +867,27 @@ class FootballAnalyticsState:
                     d1 = float(np.linalg.norm(col - self._team_centers[1]))
                     self.player_teams[tid] = 0 if d0 <= d1 else 1
 
+        pitch_ball = None
+        if ball_state is not None and ball_state.pitch_pos is not None:
+            bx, by = ball_state.pitch_pos
+            pitch_ball = (
+                int(20.0 + bx * (1010.0 / 105.0)),
+                int(20.0 + by * (640.0 / 68.0)),
+            )
+
         if self.record_telemetry:
             self.telemetry_frames.append(
                 {
                     "frame": frame_index,
                     "t_sec": round(frame_index / self.fps, 4),
                     "homography_ready": self.homography_matrix is not None,
-                    "ball_detected": self._ball_missed_frames == 0 and self.ball_position is not None,
-                    "ball_screen_xy": list(self.ball_position) if self.ball_position else None,
-                    "ball_pitch_xy": list(ball_pitch_xy) if ball_pitch_xy else None,
+                    "cmc_source": self.last_cmc_result.source if self.last_cmc_result else "none",
+                    "cmc_reliable": self.last_cmc_result.reliable if self.last_cmc_result else False,
+                    "ball_detected": bool(ball_state and ball_state.is_real_detection),
+                    "ball_airborne": bool(ball_state and ball_state.is_airborne),
+                    "ball_confidence": ball_state.confidence if ball_state else 0.0,
+                    "ball_image_xy": list(ball_state.image_pos) if (ball_state and ball_state.image_pos) else None,
+                    "ball_pitch_xy": [round(ball_state.pitch_pos[0], 3), round(ball_state.pitch_pos[1], 3)] if (ball_state and ball_state.pitch_pos) else None,
                     "players": telemetry_players,
                 }
             )
@@ -653,7 +895,7 @@ class FootballAnalyticsState:
         return players_data, pitch_players, pitch_ball
 
     def _update_teams(self):
-        """Cluster player jersey colors into Team A (0) and Team B (1) with stable ordering."""
+        """Cluster grass-masked outfield player jersey colors into Team A (0) and Team B (1)."""
         player_ids = list(self.player_colors.keys())
         color_data = np.asarray([self.player_colors[pid] for pid in player_ids], dtype=np.float32)
 
@@ -674,3 +916,36 @@ class FootballAnalyticsState:
             pid: remap[int(lbl)] for pid, lbl in zip(player_ids, labels)
         }
         self._last_kmeans_color_count = len(player_ids)
+
+    def build_player_summary(self) -> list[dict]:
+        """Compile calibrated per-player physical & spatial report rows sorted by distance."""
+        rows = []
+        for tid in sorted(self.player_distance_m.keys()):
+            role = self.player_roles.get(tid, "player")
+            team_id = self.player_teams.get(tid) if role == "player" else None
+            team_label = (
+                "Team A" if team_id == 0 else ("Team B" if team_id == 1 else role.upper())
+            )
+            samples = self._player_speed_samples.get(tid, [])
+            avg_kmh = sum(samples) / len(samples) if samples else 0.0
+            max_kmh = self.player_max_speed_kmh.get(tid, 0.0)
+            dist_m = self.player_distance_m.get(tid, 0.0)
+
+            z = self.player_zone_frames.get(tid, [0, 0, 0])
+            z_tot = max(1, sum(z))
+            rows.append(
+                {
+                    "track_id": tid,
+                    "role": role,
+                    "team": team_label,
+                    "frames_tracked": sum(z),
+                    "distance_m": round(dist_m, 2),
+                    "avg_speed_kmh": round(avg_kmh, 2),
+                    "max_speed_kmh": round(max_kmh, 2),
+                    "def_third_pct": round(100.0 * z[0] / z_tot, 1),
+                    "mid_third_pct": round(100.0 * z[1] / z_tot, 1),
+                    "att_third_pct": round(100.0 * z[2] / z_tot, 1),
+                }
+            )
+        rows.sort(key=lambda r: r["distance_m"], reverse=True)
+        return rows

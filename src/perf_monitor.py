@@ -42,12 +42,18 @@ class PerformanceMonitor:
             "player": 0.0,
             "ball": 0.0,
             "pitch": 0.0,
+            "cmc": 0.0,
             "analytics": 0.0,
             "draw": 0.0,
             "write_display": 0.0,
             "total": 0.0,
         }
         self._pitch_runs = 0
+        self._cmc_features = 0
+        self._cmc_inliers = 0
+        self._cmc_conf_sum = 0.0
+        self._cmc_reliable_frames = 0
+        self._homography_valid_frames = 0
 
         self.current_fps = 0.0
         self.average_fps = 0.0
@@ -75,6 +81,12 @@ class PerformanceMonitor:
         write_display_ms: float,
         total_ms: float,
         is_warmup: bool = False,
+        cmc_ms: float = 0.0,
+        cmc_features: int = 0,
+        cmc_inliers: int = 0,
+        cmc_confidence: float = 0.0,
+        cmc_reliable: bool = False,
+        homography_valid: bool = False,
     ):
         """Record timings for one processed frame."""
         self.total_frames += 1
@@ -94,10 +106,19 @@ class PerformanceMonitor:
         self._sum_stage_ms["player"] += player_ms
         self._sum_stage_ms["ball"] += ball_ms
         self._sum_stage_ms["pitch"] += pitch_ms
+        self._sum_stage_ms["cmc"] += cmc_ms
         self._sum_stage_ms["analytics"] += analytics_ms
         self._sum_stage_ms["draw"] += draw_ms
         self._sum_stage_ms["write_display"] += write_display_ms
         self._sum_stage_ms["total"] += total_ms
+
+        self._cmc_features += cmc_features
+        self._cmc_inliers += cmc_inliers
+        self._cmc_conf_sum += cmc_confidence
+        if cmc_reliable:
+            self._cmc_reliable_frames += 1
+        if homography_valid:
+            self._homography_valid_frames += 1
 
         if (
             self.measured_frames == 1
@@ -142,6 +163,12 @@ class PerformanceMonitor:
                 self._sum_stage_ms["pitch"] / max(1, self._pitch_runs)
             ),
             "pitch_runs": self._pitch_runs,
+            "avg_cmc_ms": self._sum_stage_ms["cmc"] / n,
+            "avg_cmc_features": self._cmc_features / n,
+            "avg_cmc_inliers": self._cmc_inliers / n,
+            "avg_cmc_confidence": self._cmc_conf_sum / n,
+            "cmc_reliable_pct": 100.0 * self._cmc_reliable_frames / n,
+            "homography_valid_pct": 100.0 * self._homography_valid_frames / n,
             "avg_analytics_ms": self._sum_stage_ms["analytics"] / n,
             "avg_draw_ms": self._sum_stage_ms["draw"] / n,
             "avg_write_display_ms": self._sum_stage_ms["write_display"] / n,
@@ -173,6 +200,8 @@ class PerformanceMonitor:
             f"  player+track  : {s['avg_player_ms']:.2f} ms",
             f"  ball          : {s['avg_ball_ms']:.2f} ms",
             f"  pitch (amort.): {s['avg_pitch_ms']:.2f} ms (ran {s['pitch_runs']}/{s['measured_frames']} frames, {s['avg_pitch_when_run_ms']:.2f} ms/run)",
+            f"  camera motion : {s['avg_cmc_ms']:.2f} ms (feats={s['avg_cmc_features']:.1f}, inliers={s['avg_cmc_inliers']:.1f}, conf={s['avg_cmc_confidence']:.2f}, reliable={s['cmc_reliable_pct']:.1f}%)",
+            f"  homography ok : {s['homography_valid_pct']:.1f}% of measured frames",
             f"  analytics     : {s['avg_analytics_ms']:.2f} ms",
             f"  draw          : {s['avg_draw_ms']:.2f} ms",
             f"  display/write : {s['avg_write_display_ms']:.2f} ms",

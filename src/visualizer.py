@@ -3,12 +3,14 @@
 import cv2
 import numpy as np
 
-from analytics import FootballAnalyticsState
+from analytics import BallState, FootballAnalyticsState
 from perf_monitor import PerformanceMonitor
 from pitch_map import create_pitch
 
 
 TEAM_COLORS = {
+    -2: (220, 225, 230), # Referee (Neutral Silver/White)
+    -1: (0, 200, 255),   # Goalkeeper (Amber/Gold)
     0: (255, 110, 40),   # Team A (Crisp BGR Blue)
     1: (60, 70, 255),    # Team B (Crisp BGR Red)
 }
@@ -16,7 +18,7 @@ UNASSIGNED_COLOR = (80, 230, 120)
 TARGET_RING_COLOR = (255, 0, 255)
 
 
-def _blend_panel(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int, alpha: float = 0.62):
+def _blend_panel(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int):
     """Draw a fast ROI-only dark translucent panel without copying the full frame."""
     h, w = frame.shape[:2]
     x1, y1 = max(0, x1), max(0, y1)
@@ -24,7 +26,6 @@ def _blend_panel(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int, alpha: f
     if x2 <= x1 or y2 <= y1:
         return
     roi = frame[y1:y2, x1:x2]
-    # Fast bit-shift darken in-place (<0.1 ms on 4K)
     roi[:] = roi >> 1
     cv2.rectangle(frame, (x1, y1), (x2, y2), (90, 100, 110), 1)
 
@@ -40,20 +41,20 @@ def _draw_tapered_trail(
     """Draw a smooth tapering gradient trail, cleanly breaking at None gaps."""
     segments: list[list[tuple[int, int]]] = []
     cur: list[tuple[int, int]] = []
-    for pt in points_seq:
-        if pt is None:
+    for item in points_seq:
+        if item is None:
             if len(cur) >= 2:
                 segments.append(cur)
             cur = []
         else:
-            cur.append(pt)
+            # Support both (x, y) and (x, y, is_real) tuples
+            cur.append((int(item[0]), int(item[1])))
     if len(cur) >= 2:
         segments.append(cur)
 
     if not segments:
         return
 
-    # Flatten active segment drawing in 4 gradient bands for speed + smooth look
     n_bands = 4
     for seg in segments:
         n = len(seg)
@@ -86,7 +87,7 @@ def _draw_label_pill(
     thickness: int,
 ):
     """Draw crisp text inside a compact dark pill above a bounding box."""
-    (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
     pad_x = max(4, int(6 * font_scale))
     pad_y = max(3, int(4 * font_scale))
     px1 = max(0, x)
@@ -114,9 +115,10 @@ def draw_frame_analytics(
     players_data: list[dict],
     pitch_players: list[tuple[int, int, int, int | None]],
     pitch_ball: tuple[int, int] | None,
-    ball_draw_info: tuple[int, int, int, int, float] | None,
+    ball_state: BallState | None,
     perf_monitor: PerformanceMonitor | None = None,
     show_heatmap: bool = True,
+    heatmap_mode: str = "all",
     show_kp_labels: bool = False,
     mode_label: str | None = None,
 ) -> np.ndarray:
@@ -126,7 +128,7 @@ def draw_frame_analytics(
     box_thick = 2 if frame_h <= 1200 else 3
     text_thick = 1 if frame_h <= 1200 else 2
 
-    # 1. Pitch keypoints (subtle markers; optional ID labels toggled via [K])
+    # 1. Pitch keypoints (subtle dots; optional ID labels toggled via [K])
     kp_r = 4 if frame_h <= 1200 else 6
     for kp_id, kx, ky in state.last_keypoints_vis:
         cv2.circle(frame, (kx, ky), kp_r, (0, 230, 110), -1, lineType=cv2.LINE_AA)
@@ -142,7 +144,7 @@ def draw_frame_analytics(
                 cv2.LINE_AA,
             )
 
-    # 2. Target player movement trail (grounded at feet, magenta -> cyan gradient)
+    # 2. Target player movement trail (grounded at feet)
     target_path = state.player_paths.get(state.target_id)
     if target_path is not None and len(target_path) >= 2:
         _draw_tapered_trail(
@@ -154,7 +156,7 @@ def draw_frame_analytics(
             max_thick=max(4, box_thick * 2 + 1),
         )
 
-    # 3. Camera-compensated Ball trajectory (warm gold -> bright yellow-cyan) & ball reticle
+    # 3. Ball trajectory (confirmed detections only) + real vs predicted marker
     if len(state.ball_path) >= 2:
         _draw_tapered_trail(
             frame,
@@ -165,33 +167,52 @@ def draw_frame_analytics(
             max_thick=max(5, box_thick * 2 + 2),
         )
 
-    if ball_draw_info is not None:
-        bx1, by1, bx2, by2, bconf = ball_draw_info
-        bcx, bcy = (bx1 + bx2) // 2, (by1 + by2) // 2
-        radius = max(12 if frame_h <= 1200 else 22, (bx2 - bx1) // 2 + 6)
-        cv2.circle(frame, (bcx, bcy), radius, (0, 255, 255), box_thick, lineType=cv2.LINE_AA)
-        cv2.circle(frame, (bcx, bcy), 4 if frame_h <= 1200 else 6, (255, 255, 255), -1)
-        _draw_label_pill(
-            frame,
-            f"BALL {bconf:.2f}",
-            bx1,
-            by1 - 6,
-            (0, 235, 255),
-            scale * 0.9,
-            text_thick,
-        )
+    if ball_state is not None:
+        if ball_state.is_real_detection and ball_state.bbox is not None and ball_state.image_pos is not None:
+            bx1, by1, bx2, by2 = ball_state.bbox
+            bcx, bcy = ball_state.image_pos
+            radius = max(12 if frame_h <= 1200 else 22, (bx2 - bx1) // 2 + 6)
+            cv2.circle(frame, (bcx, bcy), radius, (0, 255, 255), box_thick, lineType=cv2.LINE_AA)
+            cv2.circle(frame, (bcx, bcy), 4 if frame_h <= 1200 else 6, (255, 255, 255), -1)
+            air_tag = " [AIR]" if ball_state.is_airborne else ""
+            _draw_label_pill(
+                frame,
+                f"BALL {ball_state.det_conf:.2f}{air_tag}",
+                bx1,
+                by1 - 6,
+                (0, 235, 255),
+                scale * 0.9,
+                text_thick,
+            )
+        elif not ball_state.is_real_detection and ball_state.predicted_image_pos is not None:
+            pcx, pcy = ball_state.predicted_image_pos
+            prad = 14 if frame_h <= 1200 else 24
+            cv2.circle(frame, (pcx, pcy), prad, (255, 210, 60), max(1, box_thick - 1), lineType=cv2.LINE_AA)
+            cv2.line(frame, (pcx - 8, pcy), (pcx + 8, pcy), (255, 210, 60), 1)
+            cv2.line(frame, (pcx, pcy - 8), (pcx, pcy + 8), (255, 210, 60), 1)
+            _draw_label_pill(
+                frame,
+                f"PRED {ball_state.confidence:.2f}",
+                pcx - prad,
+                pcy - prad - 4,
+                (255, 190, 40),
+                scale * 0.8,
+                text_thick,
+            )
 
     # 4. Players: ground ring + clean box + compact dark pill label
     for p_info in players_data:
         tid = p_info["track_id"]
         x1, y1, x2, y2 = p_info["bbox"]
         fx, fy = p_info["foot"]
+        role = p_info["label"]
 
-        team_id = state.player_teams.get(tid)
+        is_gk = role == "goalkeeper"
+        is_ref = role == "referee"
+        team_id = -1 if is_gk else (-2 if is_ref else state.player_teams.get(tid))
         box_color = TEAM_COLORS.get(team_id, UNASSIGNED_COLOR)
         is_target = tid == state.target_id
 
-        # Ground ellipse at player's feet
         ew = max(12, (x2 - x1) // 2)
         eh = max(5, ew // 3)
         cv2.ellipse(
@@ -206,10 +227,16 @@ def draw_frame_analytics(
         )
         cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, max(1, box_thick - 1))
 
-        team_tag = "A" if team_id == 0 else ("B" if team_id == 1 else "?")
-        label_str = f"{team_tag} #{tid}"
+        spd = p_info.get("speed_kmh", 0.0)
         if is_target:
-            label_str = f"TARGET #{tid}"
+            label_str = f"TARGET #{tid} {spd:.1f}km/h"
+        elif is_gk:
+            label_str = f"GK #{tid}"
+        elif is_ref:
+            label_str = f"REF #{tid}"
+        else:
+            team_tag = "A" if team_id == 0 else ("B" if team_id == 1 else "?")
+            label_str = f"{team_tag} #{tid}" + (f" {spd:.0f}" if spd >= 12.0 else "")
         _draw_label_pill(
             frame,
             label_str,
@@ -220,13 +247,13 @@ def draw_frame_analytics(
             text_thick,
         )
 
-    # 5. Sleek bottom-left HUD card (keeps top-left broadcast scoreboard completely clear)
-    hud_w = int(frame_w * 0.34)
-    hud_h = int(frame_h * 0.14)
+    # 5. Sleek bottom-left HUD card (keeps top-left broadcast scoreboard clear)
+    hud_w = int(frame_w * 0.37)
+    hud_h = int(frame_h * 0.145)
     hx1 = int(frame_w * 0.015)
     hy2 = frame_h - int(frame_h * 0.025)
     hy1 = hy2 - hud_h
-    _blend_panel(frame, hx1, hy1, hx1 + hud_w, hy2, alpha=0.65)
+    _blend_panel(frame, hx1, hy1, hx1 + hud_w, hy2)
 
     line_h = max(20, hud_h // 4)
     tx = hx1 + int(hud_w * 0.03)
@@ -255,17 +282,16 @@ def draw_frame_analytics(
         line1 = f"Video: {state.fps:.0f} FPS | Warming up..."
         line2 = f"Frame {state.total_frames}"
 
-    line3 = (
-        f"KP: {state.last_valid_kp_count} ({state.homography_status}) | "
-        f"Ball Det: {det_pct:.0f}%"
+    cmc = state.last_cmc_result
+    cmc_txt = (
+        f"CUT"
+        if (cmc and cmc.is_camera_cut)
+        else (f"{cmc.source} {cmc.inlier_count}in ({cmc.confidence:.2f})" if cmc else "init")
     )
-    line4 = (
-        mode_label
-        if mode_label is not None
-        else "[H] Heatmap  [K] KP Labels  [P] Pause  [ESC] Quit"
-    )
+    line3 = f"{state.homography_status} | CMC: {cmc_txt} | Ball: {det_pct:.0f}%"
+    line4 = mode_label if mode_label is not None else "[H] Heatmap  [K] KP Labels  [P] Pause  [ESC] Quit"
 
-    hud_font = scale * 0.85
+    hud_font = scale * 0.82
     cv2.putText(frame, line1, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, hud_font, (240, 248, 255), text_thick, cv2.LINE_AA)
     cv2.putText(frame, line2, (tx, ty + line_h), cv2.FONT_HERSHEY_SIMPLEX, hud_font * 0.9, (190, 225, 255), text_thick, cv2.LINE_AA)
     cv2.putText(
@@ -273,25 +299,43 @@ def draw_frame_analytics(
         line3,
         (tx, ty + line_h * 2),
         cv2.FONT_HERSHEY_SIMPLEX,
-        hud_font * 0.9,
+        hud_font * 0.86,
         (110, 245, 160) if h_ok else (0, 190, 255),
         text_thick,
         cv2.LINE_AA,
     )
     line4_color = (0, 200, 255) if mode_label is not None else (180, 190, 200)
-    cv2.putText(frame, line4, (tx, ty + line_h * 3), cv2.FONT_HERSHEY_SIMPLEX, hud_font * 0.78, line4_color, text_thick, cv2.LINE_AA)
+    cv2.putText(frame, line4, (tx, ty + line_h * 3), cv2.FONT_HERSHEY_SIMPLEX, hud_font * 0.76, line4_color, text_thick, cv2.LINE_AA)
 
-    # 6. Upgraded Tactical 2D Mini-Pitch (with optional live occupancy heatmap + ball dot)
+    # 6. Upgraded Tactical 2D Mini-Pitch (all / team A / team B heatmap + pitch-space ball trail)
     pitch_canvas = create_pitch()
 
-    if show_heatmap:
-        max_val = float(state.pitch_heatmap.max())
+    hm_grid = None
+    if show_heatmap and heatmap_mode != "off":
+        if heatmap_mode == "team_a":
+            hm_grid = state.pitch_heatmap_team_a
+        elif heatmap_mode == "team_b":
+            hm_grid = state.pitch_heatmap_team_b
+        else:
+            hm_grid = state.pitch_heatmap
+
+    if hm_grid is not None:
+        max_val = float(hm_grid.max())
         if max_val > 0.15:
-            norm = np.clip((state.pitch_heatmap / max(max_val, 1.5)) * 255.0, 0, 255).astype(np.uint8)
+            norm = np.clip((hm_grid / max(max_val, 1.5)) * 255.0, 0, 255).astype(np.uint8)
             heat_big = cv2.resize(norm, (1050, 680), interpolation=cv2.INTER_LINEAR)
             heat_color = cv2.applyColorMap(heat_big, cv2.COLORMAP_JET)
             mask = heat_big > 22
             pitch_canvas[mask] = ((pitch_canvas[mask].astype(np.uint16) + heat_color[mask].astype(np.uint16)) >> 1).astype(np.uint8)
+
+    # Draw pitch-space ground ball trail on Mini-Pitch
+    if len(state.ball_pitch_path) >= 2:
+        pts_mp = [
+            (int(20.0 + px * (1010.0 / 105.0)), int(20.0 + py * (640.0 / 68.0)))
+            for px, py in state.ball_pitch_path
+        ]
+        arr_mp = np.asarray(pts_mp, dtype=np.int32).reshape(-1, 1, 2)
+        cv2.polylines(pitch_canvas, [arr_mp], isClosed=False, color=(0, 230, 255), thickness=2, lineType=cv2.LINE_AA)
 
     team_a_count = 0
     team_b_count = 0
@@ -318,20 +362,27 @@ def draw_frame_analytics(
 
     if pitch_ball is not None:
         bx, by = pitch_ball
-        cv2.circle(pitch_canvas, (bx, by), 7, (0, 255, 255), -1, lineType=cv2.LINE_AA)
-        cv2.circle(pitch_canvas, (bx, by), 7, (0, 0, 0), 2, lineType=cv2.LINE_AA)
+        if ball_state is not None and ball_state.is_real_detection:
+            cv2.circle(pitch_canvas, (bx, by), 7, (0, 255, 255), -1, lineType=cv2.LINE_AA)
+            cv2.circle(pitch_canvas, (bx, by), 7, (0, 0, 0), 2, lineType=cv2.LINE_AA)
+        else:
+            cv2.circle(pitch_canvas, (bx, by), 7, (255, 210, 60), 2, lineType=cv2.LINE_AA)
 
-    # Add sleek header bar to Mini-Pitch
     header_h = 36
     header = np.full((header_h, 1050, 3), (22, 26, 32), dtype=np.uint8)
-    ball_txt = "ON PITCH" if pitch_ball is not None else "TRACKING"
-    hm_txt = "ON" if show_heatmap else "OFF"
+    if ball_state is not None and ball_state.is_airborne:
+        ball_txt = "AIRBORNE (IMG)"
+    elif pitch_ball is not None:
+        ball_txt = "GROUND" if (ball_state and ball_state.is_real_detection) else "GROUND (PRED)"
+    else:
+        ball_txt = "LOST"
+    hm_txt = heatmap_mode.upper() if show_heatmap else "OFF"
     cv2.putText(
         header,
-        f"TACTICAL MINI-PITCH   |   Team A: {team_a_count}   Team B: {team_b_count}   |   Ball: {ball_txt}   |   Heatmap [H]: {hm_txt}",
+        f"TACTICAL MINI-PITCH  |  Team A: {team_a_count}  Team B: {team_b_count}  |  Ball: {ball_txt}  |  Heatmap [H]: {hm_txt}",
         (16, 24),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.58,
+        0.56,
         (235, 240, 245),
         1,
         cv2.LINE_AA,

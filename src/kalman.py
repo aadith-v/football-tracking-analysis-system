@@ -42,6 +42,19 @@ class KalmanFilter2D:
         self.x[0] += dx
         self.x[1] += dy
 
+    def transform_3x3(self, M: np.ndarray):
+        """Apply a 3x3 image-space camera transform M to position and linear part to velocity."""
+        p = M @ np.array([self.x[0], self.x[1], 1.0], dtype=np.float64)
+        w = p[2] if abs(p[2]) > 1e-8 else 1.0
+        self.x[0] = p[0] / w
+        self.x[1] = p[1] / w
+
+        # Rotate/scale velocity vector by the 2x2 upper-left Jacobian (assuming weak perspective)
+        A = M[:2, :2] / w
+        v = A @ np.array([self.x[2], self.x[3]], dtype=np.float64)
+        self.x[2] = v[0]
+        self.x[3] = v[1]
+
     def predict(self, dt: float = 1.0, damping: float = 0.96) -> tuple[float, float]:
         """Advance state by dt frame steps and return predicted (x, y)."""
         self.F[0, 2] = dt
