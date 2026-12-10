@@ -9,6 +9,7 @@ from pitch_map import create_pitch
 
 
 TEAM_COLORS = {
+    -3: (155, 160, 170), # Unknown role (Neutral Grey)
     -2: (220, 225, 230), # Referee (Neutral Silver/White)
     -1: (0, 200, 255),   # Goalkeeper (Amber/Gold)
     0: (255, 110, 40),   # Team A (Crisp BGR Blue)
@@ -121,6 +122,8 @@ def draw_frame_analytics(
     heatmap_mode: str = "all",
     show_kp_labels: bool = False,
     mode_label: str | None = None,
+    tactical_out=None,
+    show_team_shape: bool = True,
 ) -> np.ndarray:
     """Annotate the main frame in-place and return the rendered 2D mini-pitch."""
     frame_h, frame_w = frame.shape[:2]
@@ -209,7 +212,8 @@ def draw_frame_analytics(
 
         is_gk = role == "goalkeeper"
         is_ref = role == "referee"
-        team_id = -1 if is_gk else (-2 if is_ref else state.player_teams.get(tid))
+        is_unk = role == "unknown"
+        team_id = -1 if is_gk else (-2 if is_ref else (-3 if is_unk else state.player_teams.get(tid)))
         box_color = TEAM_COLORS.get(team_id, UNASSIGNED_COLOR)
         is_target = tid == state.target_id
 
@@ -234,6 +238,8 @@ def draw_frame_analytics(
             label_str = f"GK #{tid}"
         elif is_ref:
             label_str = f"REF #{tid}"
+        elif is_unk:
+            label_str = f"UNK #{tid}"
         else:
             team_tag = "A" if team_id == 0 else ("B" if team_id == 1 else "?")
             label_str = f"{team_tag} #{tid}" + (f" {spd:.0f}" if spd >= 12.0 else "")
@@ -284,11 +290,15 @@ def draw_frame_analytics(
 
     cmc = state.last_cmc_result
     cmc_txt = (
-        f"CUT"
+        "CUT"
         if (cmc and cmc.is_camera_cut)
         else (f"{cmc.source} {cmc.inlier_count}in ({cmc.confidence:.2f})" if cmc else "init")
     )
-    line3 = f"{state.homography_status} | CMC: {cmc_txt} | Ball: {det_pct:.0f}%"
+    scene_txt = state.last_scene.scene_type if state.last_scene else "WIDE_PITCH"
+    if scene_txt in ("CLOSE_UP", "INSUFFICIENT_PITCH", "REPLAY_OR_OTHER"):
+        line3 = f"{scene_txt} (PITCH OFF) | CMC: {cmc_txt} | Ball: {det_pct:.0f}%"
+    else:
+        line3 = f"{state.homography_status} | CMC: {cmc_txt} | Ball: {det_pct:.0f}%"
     line4 = mode_label if mode_label is not None else "[H] Heatmap  [K] KP Labels  [P] Pause  [ESC] Quit"
 
     hud_font = scale * 0.82
@@ -328,7 +338,34 @@ def draw_frame_analytics(
             mask = heat_big > 22
             pitch_canvas[mask] = ((pitch_canvas[mask].astype(np.uint16) + heat_color[mask].astype(np.uint16)) >> 1).astype(np.uint8)
 
-    # Draw pitch-space ground ball trail on Mini-Pitch
+    # Draw pitch-space ground ball trail & optional Team Shape hulls/centroids on Mini-Pitch
+    if show_team_shape and tactical_out is not None:
+        def _m2px(pt_xy: tuple[float, float]) -> tuple[int, int]:
+            return (
+                int(20.0 + float(pt_xy[0]) * (1010.0 / 105.0)),
+                int(20.0 + float(pt_xy[1]) * (640.0 / 68.0)),
+            )
+
+        for shp, color in ((tactical_out.shape_a, TEAM_COLORS[0]), (tactical_out.shape_b, TEAM_COLORS[1])):
+            if not shp.valid:
+                continue
+            if len(shp.hull_vertices_m) >= 3:
+                poly = np.asarray([_m2px(v) for v in shp.hull_vertices_m], dtype=np.int32).reshape(-1, 1, 2)
+                cv2.polylines(pitch_canvas, [poly], isClosed=True, color=color, thickness=1, lineType=cv2.LINE_AA)
+            if shp.centroid_xy_m is not None:
+                cx, cy = _m2px(shp.centroid_xy_m)
+                cv2.drawMarker(pitch_canvas, (cx, cy), color, markerType=cv2.MARKER_DIAMOND, markerSize=11, thickness=2, line_type=cv2.LINE_AA)
+
+        if (
+            tactical_out.shape_a.valid
+            and tactical_out.shape_b.valid
+            and tactical_out.shape_a.centroid_xy_m is not None
+            and tactical_out.shape_b.centroid_xy_m is not None
+        ):
+            ca = _m2px(tactical_out.shape_a.centroid_xy_m)
+            cb = _m2px(tactical_out.shape_b.centroid_xy_m)
+            cv2.line(pitch_canvas, ca, cb, (200, 210, 220), 1, cv2.LINE_AA)
+
     if len(state.ball_pitch_path) >= 2:
         pts_mp = [
             (int(20.0 + px * (1010.0 / 105.0)), int(20.0 + py * (640.0 / 68.0)))
@@ -370,19 +407,27 @@ def draw_frame_analytics(
 
     header_h = 36
     header = np.full((header_h, 1050, 3), (22, 26, 32), dtype=np.uint8)
-    if ball_state is not None and ball_state.is_airborne:
+    scene_ok = state.last_scene is None or state.last_scene.projection_allowed
+    if not scene_ok and state.last_scene is not None:
+        ball_txt = f"PAUSED ({state.last_scene.scene_type})"
+    elif ball_state is not None and ball_state.is_airborne:
         ball_txt = "AIRBORNE (IMG)"
     elif pitch_ball is not None:
         ball_txt = "GROUND" if (ball_state and ball_state.is_real_detection) else "GROUND (PRED)"
     else:
         ball_txt = "LOST"
     hm_txt = heatmap_mode.upper() if show_heatmap else "OFF"
+    poss_txt = (
+        tactical_out.possession.possession_state
+        if tactical_out is not None
+        else "N/A"
+    )
     cv2.putText(
         header,
-        f"TACTICAL MINI-PITCH  |  Team A: {team_a_count}  Team B: {team_b_count}  |  Ball: {ball_txt}  |  Heatmap [H]: {hm_txt}",
+        f"MINI-PITCH | A:{team_a_count} B:{team_b_count} | Poss:{poss_txt} | Ball:{ball_txt} | HM[H]:{hm_txt}",
         (16, 24),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.56,
+        0.52,
         (235, 240, 245),
         1,
         cv2.LINE_AA,

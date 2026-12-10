@@ -1,0 +1,790 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Football Tactical Intelligence — Coach Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1118;
+    --panel: #121a24;
+    --panel-alt: #182331;
+    --border: #243346;
+    --text: #e6edf5;
+    --muted: #8fa3ba;
+    --team-a: #3b82f6;
+    --team-b: #ef4444;
+    --ball: #facc15;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --unk: #64748b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 24px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-size: 16px; font-weight: 700; letter-spacing: 0.4px; }
+  .brand span { color: var(--team-a); }
+  .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  select, input[type="range"], button {
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+  button { cursor: pointer; }
+  button.active { background: var(--team-a); border-color: var(--team-a); color: #fff; font-weight: 600; }
+  .tabs { display: flex; gap: 6px; padding: 12px 24px 0; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .tab {
+    background: transparent; border: none; border-bottom: 2px solid transparent;
+    border-radius: 0; padding: 10px 16px; color: var(--muted); font-weight: 600; font-size: 13px;
+  }
+  .tab.active { color: var(--text); border-bottom-color: var(--team-a); }
+  main { padding: 18px 24px 36px; max-width: 1480px; margin: 0 auto; }
+  .section { display: none; }
+  .section.active { display: block; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); margin-bottom: 6px; }
+  .kpi-val { font-size: 22px; font-weight: 700; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+
+  .split-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .split-equal { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 1020px) { .split-2, .split-equal { grid-template-columns: 1fr; } }
+
+  video { width: 100%; border-radius: 8px; background: #000; max-height: 430px; }
+  canvas { width: 100%; border-radius: 8px; display: block; background: #0d1610; }
+
+  .timeline-bar {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+  }
+  .timeline-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600;
+    background: var(--panel-alt); border: 1px solid var(--border);
+  }
+  .badge.a { border-color: var(--team-a); color: #93c5fd; }
+  .badge.b { border-color: var(--team-b); color: #fca5a5; }
+  .badge.ok { border-color: var(--ok); color: #6ee7b7; }
+  .badge.warn { border-color: var(--warn); color: #fcd34d; }
+
+  .poss-bar { height: 18px; border-radius: 6px; overflow: hidden; display: flex; background: var(--panel-alt); margin: 8px 0; }
+  .poss-seg { height: 100%; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; cursor: pointer; }
+  tr:hover { background: rgba(59, 130, 246, 0.08); cursor: pointer; }
+  .empty-state {
+    padding: 20px; border: 1px dashed var(--border); border-radius: 8px;
+    color: var(--muted); font-size: 13px; text-align: center;
+  }
+  .chip-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .strip-canvas { height: 34px; cursor: pointer; background: var(--panel-alt); border-radius: 6px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">FOOTBALL <span>TACTICAL INTELLIGENCE</span> &mdash; Coach Analytics</div>
+  <div class="controls">
+    <label for="matchSelect" style="font-size:12px;color:var(--muted);">Match Clip:</label>
+    <select id="matchSelect"></select>
+    <span id="metaBadge" class="badge">Loading...</span>
+  </div>
+</header>
+
+<div class="tabs">
+  <button class="tab active" data-tab="overview">Match Overview</button>
+  <button class="tab" data-tab="players">Player Performance</button>
+  <button class="tab" data-tab="tactical">Tactical Shape &amp; States</button>
+  <button class="tab" data-tab="passing">Possession &amp; Passing</button>
+</div>
+
+<main>
+  <!-- SYNCHRONIZED VIDEO + MINI-PITCH TIMELINE (visible cleanly in Overview & accessible everywhere) -->
+  <div class="timeline-bar">
+    <div class="timeline-top">
+      <div>
+        <strong id="timeReadout">0.00 s</strong> <span style="color:var(--muted);font-size:12px;" id="frameReadout">Frame 0 / 0</span>
+      </div>
+      <div class="chip-row" style="margin:0;">
+        <span id="sceneBadge" class="badge">Scene: -</span>
+        <span id="homoBadge" class="badge">Calibration: -</span>
+        <span id="possLiveBadge" class="badge">Possession: -</span>
+        <span id="tacLiveBadge" class="badge">Tactical State: -</span>
+      </div>
+    </div>
+    <input id="scrubber" type="range" min="0" max="1" value="0" style="width:100%;" />
+    <canvas id="possStripCanvas" class="strip-canvas" width="1200" height="34" title="Click to scrub by possession state"></canvas>
+  </div>
+
+  <!-- TAB 1: MATCH OVERVIEW -->
+  <section id="tab-overview" class="section active">
+    <div class="kpi-grid" id="overviewKpis"></div>
+
+    <div class="split-2">
+      <div class="card">
+        <div class="card-title">Annotated Broadcast Video (Synchronized)</div>
+        <video id="matchVideo" controls preload="metadata"></video>
+        <div id="noVideoNotice" class="empty-state" style="display:none;">No annotated MP4 found for this clip.</div>
+      </div>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:6px;">
+          <div class="card-title" style="margin:0;">Interactive 2D Tactical Pitch</div>
+          <div style="display:flex;gap:6px;">
+            <button id="btnShapeToggle" class="active">Shape Hulls</button>
+            <button id="btnPathToggle" class="active">Selected Path</button>
+          </div>
+        </div>
+        <canvas id="pitchCanvas" width="760" height="492"></canvas>
+        <div class="kpi-sub" id="pitchCaption">Click any player row or pass event to inspect movement trajectory.</div>
+      </div>
+    </div>
+
+    <div class="split-equal">
+      <div class="card">
+        <div class="card-title">Possession Breakdown (Explicit Total Clip Time)</div>
+        <div id="possBreakdown"></div>
+      </div>
+      <div class="card">
+        <div class="card-title">Tactical Caution &amp; Evidence Summary</div>
+        <div id="cautionNotes" style="font-size:13px;color:var(--muted);"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: PLAYER PERFORMANCE -->
+  <section id="tab-players" class="section">
+    <div class="split-2">
+      <div class="card" style="overflow-x:auto;">
+        <div class="card-title">Player Physical &amp; Positional Profiles (Click row to highlight path)</div>
+        <table id="playerTable">
+          <thead>
+            <tr>
+              <th data-sort="track_id">ID</th>
+              <th data-sort="team">Team</th>
+              <th data-sort="active_time_s">Time(s)</th>
+              <th data-sort="distance_m">Dist(m)</th>
+              <th data-sort="avg_speed_kmh">Avg km/h</th>
+              <th data-sort="max_speed_kmh">Max km/h</th>
+              <th>Spatial L/M/R</th>
+              <th>Rel D/M/A</th>
+              <th>Likely Profile</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <div class="card-title">Selected Player Breakdown</div>
+        <div id="selectedPlayerPanel" class="empty-state">Select a player from the table to inspect role evidence, speed bounds, and movement trail.</div>
+        <canvas id="playerPitchCanvas" width="600" height="390" style="margin-top:12px;"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: TACTICAL SHAPE & STATES -->
+  <section id="tab-tactical" class="section">
+    <div class="kpi-grid" id="shapeKpis"></div>
+    <div class="split-equal">
+      <div class="card">
+        <div class="card-title">Team Width &amp; Length Over Time (Meters)</div>
+        <canvas id="shapeChart" width="640" height="240"></canvas>
+      </div>
+      <div class="card">
+        <div class="card-title">Estimated Formations &amp; Confidence</div>
+        <div id="formationPanel"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">Tactical States Timeline (Click any segment to jump)</div>
+      <table id="tacticalStateTable">
+        <thead>
+          <tr><th>Team</th><th>State</th><th>Start</th><th>End</th><th>Duration</th><th>Conf</th><th>Evidence</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: POSSESSION & PASSING -->
+  <section id="tab-passing" class="section">
+    <div class="split-equal">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <div class="card-title" style="margin:0;">Confidence-Filtered Pass Network</div>
+          <div style="font-size:12px;color:var(--muted);">
+            Min Conf: <strong id="confFilterVal">0.45</strong>
+            <input id="confFilter" type="range" min="0" max="0.90" step="0.05" value="0.45" style="width:120px;vertical-align:middle;" />
+            <select id="netTeamSelect" style="margin-left:6px;">
+              <option value="all">Both Teams</option>
+              <option value="0">Team A</option>
+              <option value="1">Team B</option>
+            </select>
+          </div>
+        </div>
+        <canvas id="passNetCanvas" width="680" height="440"></canvas>
+        <div class="kpi-sub">Solid arrows = COMPLETED_PASS. Dashed arrows = POTENTIAL_PASS. Low-confidence connections excluded by slider.</div>
+      </div>
+      <div class="card" style="overflow-x:auto;">
+        <div class="card-title">Detected Pass Events (Click to seek)</div>
+        <table id="passTable">
+          <thead><tr><th>ID</th><th>Time</th><th>Team</th><th>Passer→Rec</th><th>Dist</th><th>Cov</th><th>Conf</th><th>Class</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card" style="overflow-x:auto;">
+      <div class="card-title">Possession Sequences</div>
+      <table id="seqTable">
+        <thead><tr><th>#</th><th>Team</th><th>Start</th><th>End</th><th>Duration</th><th>Players</th><th>Conf</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+let DATA = null;
+let curFrameIdx = 0;
+let selectedPlayerId = null;
+let showShapes = true;
+let showSelectedPath = true;
+let sortKey = "distance_m";
+let sortDesc = true;
+let syncingFromVideo = false;
+
+const els = {
+  matchSelect: document.getElementById("matchSelect"),
+  metaBadge: document.getElementById("metaBadge"),
+  video: document.getElementById("matchVideo"),
+  noVideo: document.getElementById("noVideoNotice"),
+  scrubber: document.getElementById("scrubber"),
+  timeReadout: document.getElementById("timeReadout"),
+  frameReadout: document.getElementById("frameReadout"),
+  sceneBadge: document.getElementById("sceneBadge"),
+  homoBadge: document.getElementById("homoBadge"),
+  possLiveBadge: document.getElementById("possLiveBadge"),
+  tacLiveBadge: document.getElementById("tacLiveBadge"),
+  pitchCanvas: document.getElementById("pitchCanvas"),
+  playerPitchCanvas: document.getElementById("playerPitchCanvas"),
+  possStrip: document.getElementById("possStripCanvas"),
+  passNetCanvas: document.getElementById("passNetCanvas"),
+  shapeChart: document.getElementById("shapeChart"),
+  confFilter: document.getElementById("confFilter"),
+  confFilterVal: document.getElementById("confFilterVal"),
+  netTeamSelect: document.getElementById("netTeamSelect"),
+};
+
+document.querySelectorAll(".tab").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".section").forEach(s => s.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+    renderAllCanvases();
+  });
+});
+
+document.getElementById("btnShapeToggle").onclick = (e) => {
+  showShapes = !showShapes;
+  e.target.classList.toggle("active", showShapes);
+  drawPitchAtFrame(curFrameIdx);
+};
+document.getElementById("btnPathToggle").onclick = (e) => {
+  showSelectedPath = !showSelectedPath;
+  e.target.classList.toggle("active", showSelectedPath);
+  drawPitchAtFrame(curFrameIdx);
+};
+els.confFilter.oninput = () => {
+  els.confFilterVal.textContent = Number(els.confFilter.value).toFixed(2);
+  renderPassSection();
+};
+els.netTeamSelect.onchange = () => renderPassSection();
+
+els.scrubber.oninput = () => {
+  curFrameIdx = Number(els.scrubber.value);
+  if (DATA && DATA.frames[curFrameIdx] && !els.video.paused) els.video.pause();
+  if (DATA && DATA.frames[curFrameIdx] && els.video.readyState >= 1) {
+    els.video.currentTime = DATA.frames[curFrameIdx].t_sec;
+  }
+  updateFrameView();
+};
+
+els.video.ontimeupdate = () => {
+  if (!DATA || !DATA.frames.length) return;
+  const t = els.video.currentTime;
+  const fps = DATA.metadata.source_fps || 30;
+  const idx = Math.min(DATA.frames.length - 1, Math.max(0, Math.round(t * fps)));
+  if (idx !== curFrameIdx) {
+    curFrameIdx = idx;
+    els.scrubber.value = curFrameIdx;
+    updateFrameView();
+  }
+};
+
+function seekToTime(tSec) {
+  if (!DATA || !DATA.frames.length) return;
+  const fps = DATA.metadata.source_fps || 30;
+  curFrameIdx = Math.min(DATA.frames.length - 1, Math.max(0, Math.round(tSec * fps)));
+  els.scrubber.value = curFrameIdx;
+  if (els.video.readyState >= 1) els.video.currentTime = tSec;
+  updateFrameView();
+}
+
+function drawPitchBase(ctx, w, h) {
+  const pad = 16;
+  const pw = w - pad * 2, ph = h - pad * 2;
+  ctx.fillStyle = "#0e3b1b";
+  ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = "rgba(255,255,255,0.45)";
+  ctx.lineWidth = 1.4;
+  ctx.strokeRect(pad, pad, pw, ph);
+  const mx = (x) => pad + (x / 105) * pw;
+  const my = (y) => pad + (y / 68) * ph;
+  // Halfway + circle
+  ctx.beginPath(); ctx.moveTo(mx(52.5), my(0)); ctx.lineTo(mx(52.5), my(68)); ctx.stroke();
+  ctx.beginPath(); ctx.arc(mx(52.5), my(34), (9.15 / 105) * pw, 0, Math.PI * 2); ctx.stroke();
+  // Penalty areas
+  ctx.strokeRect(mx(0), my(13.84), mx(16.5) - mx(0), my(54.16) - my(13.84));
+  ctx.strokeRect(mx(88.5), my(13.84), mx(105) - mx(88.5), my(54.16) - my(13.84));
+  // 6-yard boxes
+  ctx.strokeRect(mx(0), my(24.84), mx(5.5) - mx(0), my(43.16) - my(24.84));
+  ctx.strokeRect(mx(99.5), my(24.84), mx(105) - mx(99.5), my(43.16) - my(24.84));
+  return { mx, my };
+}
+
+function drawPitchAtFrame(idx) {
+  if (!DATA || !DATA.frames.length) return;
+  const fr = DATA.frames[idx];
+  const ctx = els.pitchCanvas.getContext("2d");
+  const { mx, my } = drawPitchBase(ctx, els.pitchCanvas.width, els.pitchCanvas.height);
+
+  if (!fr.projection_allowed) {
+    ctx.fillStyle = "rgba(11, 17, 24, 0.72)";
+    ctx.fillRect(0, 0, els.pitchCanvas.width, els.pitchCanvas.height);
+    ctx.fillStyle = "#fcd34d";
+    ctx.font = "bold 16px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`Pitch Projection Paused (${fr.scene_type} / H:${fr.homography_tier})`, els.pitchCanvas.width / 2, els.pitchCanvas.height / 2);
+    ctx.textAlign = "left";
+    return;
+  }
+
+  const tac = fr.tactical || {};
+  if (showShapes) {
+    for (const [shp, stroke, fill] of [
+      [tac.shape_a, "#3b82f6", "rgba(59,130,246,0.12)"],
+      [tac.shape_b, "#ef4444", "rgba(239,68,68,0.12)"]
+    ]) {
+      if (!shp) continue;
+      if (shp.hull && shp.hull.length >= 3) {
+        ctx.beginPath();
+        shp.hull.forEach(([hx, hy], i) => {
+          if (i === 0) ctx.moveTo(mx(hx), my(hy));
+          else ctx.lineTo(mx(hx), my(hy));
+        });
+        ctx.closePath();
+        ctx.fillStyle = fill; ctx.fill();
+        ctx.strokeStyle = stroke; ctx.lineWidth = 1.3; ctx.stroke();
+      }
+      if (shp.centroid) {
+        const cx = mx(shp.centroid[0]), cy = my(shp.centroid[1]);
+        ctx.strokeStyle = stroke; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(cx - 6, cy - 6); ctx.lineTo(cx + 6, cy + 6); ctx.moveTo(cx + 6, cy - 6); ctx.lineTo(cx - 6, cy + 6); ctx.stroke();
+      }
+    }
+  }
+
+  // Optional movement trail for selectedPlayerId
+  if (showSelectedPath && selectedPlayerId !== null) {
+    const pts = [];
+    for (let i = 0; i <= idx; i++) {
+      const f = DATA.frames[i];
+      if (!f.projection_allowed) continue;
+      const p = (f.players || []).find(pl => pl.id === selectedPlayerId && pl.pitch_xy);
+      if (p) pts.push(p.pitch_xy);
+    }
+    if (pts.length >= 2) {
+      ctx.beginPath();
+      pts.forEach(([px, py], i) => i === 0 ? ctx.moveTo(mx(px), my(py)) : ctx.lineTo(mx(px), my(py)));
+      ctx.strokeStyle = "#e879f9"; ctx.lineWidth = 2.5; ctx.stroke();
+    }
+  }
+
+  const ctrlId = tac.controlling_player_id;
+  for (const p of (fr.players || [])) {
+    if (!p.pitch_xy) continue;
+    const x = mx(p.pitch_xy[0]), y = my(p.pitch_xy[1]);
+    let color = "#94a3b8";
+    if (p.role === "goalkeeper") color = "#f59e0b";
+    else if (p.role === "referee") color = "#cbd5e1";
+    else if (p.team === 0) color = "#3b82f6";
+    else if (p.team === 1) color = "#ef4444";
+
+    if (p.id === selectedPlayerId) {
+      ctx.beginPath(); ctx.arc(x, y, 12, 0, Math.PI * 2);
+      ctx.strokeStyle = "#e879f9"; ctx.lineWidth = 2.5; ctx.stroke();
+    }
+    if (p.id === ctrlId && tac.association_state === "CONTROLLED") {
+      ctx.beginPath(); ctx.arc(x, y, 11, 0, Math.PI * 2);
+      ctx.strokeStyle = "#facc15"; ctx.lineWidth = 2.2; ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(x, y, 6.5, 0, Math.PI * 2);
+    ctx.fillStyle = color; ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = "10px sans-serif";
+    ctx.fillText(String(p.id), x + 8, y + 3);
+  }
+
+  if (fr.ball_pitch_xy) {
+    const bx = mx(fr.ball_pitch_xy[0]), by = my(fr.ball_pitch_xy[1]);
+    ctx.beginPath(); ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = fr.ball_detected ? "#facc15" : "#fb923c"; ctx.fill();
+    ctx.strokeStyle = "#000"; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+}
+
+function updateFrameView() {
+  if (!DATA || !DATA.frames.length) return;
+  const fr = DATA.frames[curFrameIdx];
+  els.timeReadout.textContent = `${fr.t_sec.toFixed(2)} s`;
+  els.frameReadout.textContent = `Frame ${fr.frame} / ${DATA.metadata.total_frames}`;
+  els.sceneBadge.textContent = `Scene: ${fr.scene_type}`;
+  els.homoBadge.textContent = `H: ${fr.homography_tier} (${Math.round((fr.homography_conf || 0) * 100)}%)`;
+  const tac = fr.tactical || {};
+  els.possLiveBadge.textContent = `Poss: ${tac.possession || "UNKNOWN"}`;
+  els.tacLiveBadge.textContent = `A: ${tac.tactical_state_a || "UNKNOWN"} | B: ${tac.tactical_state_b || "UNKNOWN"}`;
+  drawPitchAtFrame(curFrameIdx);
+}
+
+function renderPossStrip() {
+  const ctx = els.possStrip.getContext("2d");
+  const w = els.possStrip.width, h = els.possStrip.height;
+  ctx.fillStyle = "#182331"; ctx.fillRect(0, 0, w, h);
+  const frames = DATA.frames || [];
+  if (!frames.length) return;
+  const cw = w / frames.length;
+  const cmap = { TEAM_A: "#3b82f6", TEAM_B: "#ef4444", CONTESTED: "#f59e0b", LOOSE: "#10b981", UNKNOWN: "#475569" };
+  frames.forEach((f, i) => {
+    const st = (f.tactical && f.tactical.possession) || "UNKNOWN";
+    ctx.fillStyle = cmap[st] || "#475569";
+    ctx.fillRect(i * cw, 4, Math.ceil(cw), h - 8);
+  });
+}
+els.possStrip.onclick = (e) => {
+  if (!DATA || !DATA.frames.length) return;
+  const r = els.possStrip.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  const idx = Math.floor(ratio * (DATA.frames.length - 1));
+  seekToTime(DATA.frames[idx].t_sec);
+};
+
+function renderOverview() {
+  const m = DATA.metadata;
+  const tac = (DATA.summary && DATA.summary.tactical) || {};
+  const poss = tac.possession_summary || {};
+  const shape = tac.team_shape_summary || {};
+  const detPct = m.total_frames ? ((m.ball_detected_frames / m.total_frames) * 100).toFixed(1) : "0.0";
+  const dirTxt = m.attack_dir_team_a === 1 ? "Team A L→R | B R→L" : (m.attack_dir_team_a === -1 ? "Team A R→L | B L→R" : "UNKNOWN");
+
+  els.metaBadge.textContent = `${m.width}x${m.height} @ ${m.source_fps} FPS | Proc ${m.processing_fps} FPS`;
+  els.overviewKpis.innerHTML = [
+    ["Duration", `${(m.total_frames / (m.source_fps || 30)).toFixed(1)} s`, `${m.total_frames} frames @ ${m.source_fps} FPS`],
+    ["Ball Tracking Coverage", `${detPct}%`, `${m.ball_detected_frames}/${m.total_frames} frames real det`],
+    ["Tracked Entities", `${m.unique_player_ids}`, "Canonical stitched IDs"],
+    ["Attack Direction", dirTxt, m.attack_dir_evidence || "Evidence threshold guarded"],
+    ["Passes Detected", `${(tac.pass_events || []).length}`, "Filterable by confidence"],
+  ].map(([t, v, s]) => `<div class="card"><div class="card-title">${t}</div><div class="kpi-val">${v}</div><div class="kpi-sub">${s}</div></div>`).join("");
+
+  if (DATA._video_url) {
+    els.video.style.display = "block";
+    els.noVideo.style.display = "none";
+    els.video.src = DATA._video_url;
+  } else {
+    els.video.style.display = "none";
+    els.noVideo.style.display = "block";
+  }
+
+  document.getElementById("possBreakdown").innerHTML = `
+    <div class="poss-bar">
+      <div class="poss-seg" style="width:${poss.team_a_pct||0}%;background:var(--team-a)" title="Team A ${poss.team_a_pct||0}%"></div>
+      <div class="poss-seg" style="width:${poss.team_b_pct||0}%;background:var(--team-b)" title="Team B ${poss.team_b_pct||0}%"></div>
+      <div class="poss-seg" style="width:${poss.contested_pct||0}%;background:var(--warn)" title="Contested ${poss.contested_pct||0}%"></div>
+      <div class="poss-seg" style="width:${poss.loose_pct||0}%;background:var(--ok)" title="Loose ${poss.loose_pct||0}%"></div>
+      <div class="poss-seg" style="width:${poss.unknown_pct||0}%;background:var(--unk)" title="Unknown ${poss.unknown_pct||0}%"></div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:8px;font-size:12px;margin-top:8px;">
+      <div><span class="badge a">Team A</span><br><strong>${poss.team_a_pct||0}%</strong> (${poss.team_a_duration_s||0}s)</div>
+      <div><span class="badge b">Team B</span><br><strong>${poss.team_b_pct||0}%</strong> (${poss.team_b_duration_s||0}s)</div>
+      <div><span class="badge warn">Contested</span><br><strong>${poss.contested_pct||0}%</strong></div>
+      <div><span class="badge ok">Loose</span><br><strong>${poss.loose_pct||0}%</strong></div>
+      <div><span class="badge">Unknown</span><br><strong>${poss.unknown_pct||0}%</strong> (${poss.unknown_duration_s||0}s)</div>
+    </div>
+  `;
+
+  document.getElementById("cautionNotes").innerHTML = `
+    <p><strong>Honest Data Policy:</strong> Highlight clips under 15s cannot establish long-term formations or definitive scouting profiles.</p>
+    <p style="margin-top:6px;">&bull; Mean Shape Visibility: Team A ${shape.team_a ? shape.team_a.avg_players_visible : 0} players, Team B ${shape.team_b ? shape.team_b.avg_players_visible : 0} players.</p>
+    <p>&bull; Homography valid rate: ${m.homography_valid_pct}% | CMC reliable rate: ${m.cmc_reliable_pct}%.</p>
+  `;
+}
+
+function renderPlayers() {
+  const stats = (DATA.summary && DATA.summary.player_stats) || [];
+  const tac = (DATA.summary && DATA.summary.tactical) || {};
+  const profMap = {};
+  (tac.player_role_profiles || []).forEach(pr => { profMap[pr.track_id] = pr; });
+
+  const sorted = [...stats].sort((a, b) => {
+    const va = a[sortKey] ?? -1, vb = b[sortKey] ?? -1;
+    return sortDesc ? (vb > va ? 1 : -1) : (va > vb ? 1 : -1);
+  });
+
+  const tbody = document.querySelector("#playerTable tbody");
+  tbody.innerHTML = sorted.map(r => {
+    const pr = profMap[r.track_id];
+    const rel = r.rel_def_third_pct != null ? `${r.rel_def_third_pct}/${r.rel_mid_third_pct}/${r.rel_att_third_pct}%` : "UNKNOWN";
+    const profTxt = pr ? `${pr.likely_profile} (${Math.round(pr.confidence * 100)}%)` : "UNKNOWN";
+    const teamCls = r.team === "Team A" ? "a" : (r.team === "Team B" ? "b" : "");
+    return `<tr data-tid="${r.track_id}">
+      <td><strong>#${r.track_id}</strong></td>
+      <td><span class="badge ${teamCls}">${r.team}</span></td>
+      <td>${r.active_time_s ?? "-"}</td>
+      <td><strong>${r.distance_m}</strong></td>
+      <td>${r.avg_speed_kmh}</td>
+      <td>${r.max_speed_kmh}</td>
+      <td>${r.left_third_pct ?? r.def_third_pct}/${r.mid_third_pct}/${r.right_third_pct ?? r.att_third_pct}%</td>
+      <td>${rel}</td>
+      <td>${profTxt}</td>
+    </tr>`;
+  }).join("");
+
+  tbody.querySelectorAll("tr").forEach(tr => {
+    tr.onclick = () => {
+      selectedPlayerId = Number(tr.dataset.tid);
+      showPlayerDetail(selectedPlayerId, stats.find(s => s.track_id === selectedPlayerId), profMap[selectedPlayerId]);
+      drawPitchAtFrame(curFrameIdx);
+    };
+  });
+}
+
+function showPlayerDetail(tid, stat, prof) {
+  const panel = document.getElementById("selectedPlayerPanel");
+  if (!stat) return;
+  panel.className = "";
+  panel.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <h3>Player #${tid} (${stat.team} &bull; ${stat.role})</h3>
+      <span class="badge">${prof ? prof.likely_profile : "Unknown"}</span>
+    </div>
+    <p style="font-size:13px;">Distance: <strong>${stat.distance_m} m</strong> | Avg Speed: <strong>${stat.avg_speed_kmh} km/h</strong> | Max Speed: <strong>${stat.max_speed_kmh} km/h</strong></p>
+    <p style="font-size:12px;color:var(--muted);margin-top:4px;">Attack Direction: ${stat.attack_direction} | Evidence: ${prof ? prof.evidence : "N/A"}</p>
+  `;
+  const ctx = els.playerPitchCanvas.getContext("2d");
+  const { mx, my } = drawPitchBase(ctx, els.playerPitchCanvas.width, els.playerPitchCanvas.height);
+  const pts = [];
+  DATA.frames.forEach(f => {
+    if (!f.projection_allowed) return;
+    const p = (f.players || []).find(pl => pl.id === tid && pl.pitch_xy);
+    if (p) pts.push(p.pitch_xy);
+  });
+  if (pts.length >= 2) {
+    ctx.beginPath();
+    pts.forEach(([px, py], i) => i === 0 ? ctx.moveTo(mx(px), my(py)) : ctx.lineTo(mx(px), my(py)));
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.beginPath(); ctx.arc(mx(pts[0][0]), my(pts[0][1]), 5, 0, Math.PI * 2); ctx.fillStyle = "#10b981"; ctx.fill();
+    ctx.beginPath(); ctx.arc(mx(pts[pts.length - 1][0]), my(pts[pts.length - 1][1]), 6, 0, Math.PI * 2); ctx.fillStyle = "#ef4444"; ctx.fill();
+  }
+}
+
+function renderTacticalSection() {
+  const tac = (DATA.summary && DATA.summary.tactical) || {};
+  const shp = tac.team_shape_summary || {};
+  const sa = shp.team_a || {}, sb = shp.team_b || {};
+  document.getElementById("shapeKpis").innerHTML = [
+    ["Team A Width / Length", sa.avg_width_m != null ? `${sa.avg_width_m}m × ${sa.avg_length_m}m` : "N/A", `Hull Area: ${sa.avg_hull_area_m2 ?? "-"} m²`],
+    ["Team B Width / Length", sb.avg_width_m != null ? `${sb.avg_width_m}m × ${sb.avg_length_m}m` : "N/A", `Hull Area: ${sb.avg_hull_area_m2 ?? "-"} m²`],
+    ["Avg Nearest-Neighbor", `${sa.avg_nn_dist_m ?? "-"}m / ${sb.avg_nn_dist_m ?? "-"}m`, "Team A / Team B compactness"],
+    ["Inter-Team Centroid Gap", shp.avg_inter_team_centroid_dist_m != null ? `${shp.avg_inter_team_centroid_dist_m} m` : "N/A", "Mean separation between teams"],
+  ].map(([t, v, s]) => `<div class="card"><div class="card-title">${t}</div><div class="kpi-val">${v}</div><div class="kpi-sub">${s}</div></div>`).join("");
+
+  // Shape timeline chart
+  const ctx = els.shapeChart.getContext("2d");
+  const w = els.shapeChart.width, h = els.shapeChart.height;
+  ctx.fillStyle = "#0e151e"; ctx.fillRect(0, 0, w, h);
+  const frames = DATA.frames || [];
+  if (frames.length > 1) {
+    const plot = (getter, color) => {
+      ctx.beginPath(); let started = false;
+      frames.forEach((f, i) => {
+        const val = getter(f.tactical);
+        if (val == null) { started = false; return; }
+        const x = (i / (frames.length - 1)) * (w - 30) + 15;
+        const y = h - 20 - Math.min(1, val / 68) * (h - 40);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+    };
+    plot(t => t && t.shape_a && t.shape_a.width_m, "#3b82f6");
+    plot(t => t && t.shape_b && t.shape_b.width_m, "#ef4444");
+    plot(t => t && t.inter_team_centroid_dist_m, "#facc15");
+  }
+
+  const fl = tac.formation_timeline || [];
+  document.getElementById("formationPanel").innerHTML = fl.length
+    ? fl.map(s => `<div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;">
+        <span class="badge ${s.team_id===0?'a':'b'}">${s.team}</span>
+        <strong>${s.formation}</strong> (${Math.round(s.confidence*100)}% conf, avg ${s.avg_valid_players} players)
+        <div class="kpi-sub">${s.start_time_s}s → ${s.end_time_s}s &bull; ${s.evidence}</div>
+      </div>`).join("")
+    : `<div class="empty-state">Insufficient visible players or orientation confidence to assign formations.</div>`;
+
+  const trows = tac.tactical_state_segments || [];
+  document.querySelector("#tacticalStateTable tbody").innerHTML = trows.map(s => `<tr data-t="${s.start_time_s}">
+    <td><span class="badge ${s.team_id===0?'a':'b'}">${s.team}</span></td>
+    <td><strong>${s.state}</strong></td>
+    <td>${s.start_time_s}s</td><td>${s.end_time_s}s</td><td>${s.duration_s}s</td>
+    <td>${Math.round(s.confidence*100)}%</td>
+    <td style="font-size:12px;color:var(--muted);">${s.evidence}</td>
+  </tr>`).join("");
+  document.querySelectorAll("#tacticalStateTable tbody tr").forEach(tr => tr.onclick = () => seekToTime(Number(tr.dataset.t)));
+}
+
+function renderPassSection() {
+  const tac = (DATA.summary && DATA.summary.tactical) || {};
+  const minC = Number(els.confFilter.value);
+  const teamFilt = els.netTeamSelect.value;
+  const events = (tac.pass_events || []).filter(e => e.confidence >= minC && (teamFilt === "all" || String(e.team_id) === teamFilt));
+
+  const tbody = document.querySelector("#passTable tbody");
+  tbody.innerHTML = events.length
+    ? events.map(e => `<tr data-t="${e.start_time_s}">
+        <td>${e.event_id}</td><td>${e.start_time_s}s→${e.end_time_s}s</td>
+        <td><span class="badge ${e.team_id===0?'a':'b'}">${e.team}</span></td>
+        <td>#${e.passer_id ?? "?"} → #${e.receiver_id ?? "?"}</td>
+        <td>${e.distance_m != null ? e.distance_m + 'm' : '-'}</td>
+        <td>${Math.round(e.ball_coverage_ratio * 100)}%</td>
+        <td>${Math.round(e.confidence * 100)}%</td>
+        <td><strong>${e.classification}</strong></td>
+      </tr>`).join("")
+    : `<tr><td colspan="8" class="empty-state">No pass events meet the >= ${minC.toFixed(2)} confidence filter.</td></tr>`;
+  tbody.querySelectorAll("tr[data-t]").forEach(tr => tr.onclick = () => seekToTime(Number(tr.dataset.t)));
+
+  const seqs = tac.possession_sequences || [];
+  document.querySelector("#seqTable tbody").innerHTML = seqs.map(s => `<tr data-t="${s.start_time_s}">
+    <td>${s.sequence_id}</td>
+    <td><span class="badge ${s.possession_state==='TEAM_A'?'a':'b'}">${s.possession_state}</span></td>
+    <td>${s.start_time_s}s</td><td>${s.end_time_s}s</td><td>${s.duration_s}s</td>
+    <td>${(s.primary_players || []).map(x => '#' + x).join(', ') || '-'}</td>
+    <td>${Math.round(s.avg_confidence * 100)}%</td>
+  </tr>`).join("");
+  document.querySelectorAll("#seqTable tbody tr").forEach(tr => tr.onclick = () => seekToTime(Number(tr.dataset.t)));
+
+  // Draw filtered Pass Network
+  const ctx = els.passNetCanvas.getContext("2d");
+  const { mx, my } = drawPitchBase(ctx, els.passNetCanvas.width, els.passNetCanvas.height);
+  const net = tac.pass_network || { nodes: [], edges: [] };
+  const nodeById = {};
+  net.nodes.forEach(n => { nodeById[n.player_id] = n; });
+
+  events.filter(e => (e.classification === "COMPLETED_PASS" || e.classification === "POTENTIAL_PASS") && e.passer_id != null && e.receiver_id != null).forEach(ev => {
+    const n1 = nodeById[ev.passer_id], n2 = nodeById[ev.receiver_id];
+    if (!n1 || !n2) return;
+    const x1 = mx(n1.x_m), y1 = my(n1.y_m), x2 = mx(n2.x_m), y2 = my(n2.y_m);
+    ctx.save();
+    ctx.strokeStyle = ev.team_id === 0 ? "#60a5fa" : "#f87171";
+    ctx.lineWidth = ev.classification === "COMPLETED_PASS" ? 2.5 : 1.5;
+    if (ev.classification !== "COMPLETED_PASS") ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    const ang = Math.atan2(y2 - y1, x2 - x1);
+    ctx.beginPath(); ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - 9 * Math.cos(ang - 0.35), y2 - 9 * Math.sin(ang - 0.35));
+    ctx.lineTo(x2 - 9 * Math.cos(ang + 0.35), y2 - 9 * Math.sin(ang + 0.35));
+    ctx.closePath(); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
+    ctx.restore();
+  });
+
+  net.nodes.filter(n => teamFilt === "all" || String(n.team_id) === teamFilt).forEach(n => {
+    const x = mx(n.x_m), y = my(n.y_m);
+    ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2);
+    ctx.fillStyle = n.team_id === 0 ? "#3b82f6" : "#ef4444"; ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.fillStyle = "#fff"; ctx.font = "10px sans-serif"; ctx.fillText(`#${n.player_id}`, x + 9, y + 3);
+  });
+}
+
+function renderAllCanvases() {
+  if (!DATA) return;
+  drawPitchAtFrame(curFrameIdx);
+  renderPossStrip();
+  renderTacticalSection();
+  renderPassSection();
+}
+
+async function loadMatch(stem) {
+  const res = await fetch(`/api/telemetry?match=${encodeURIComponent(stem)}`);
+  DATA = await res.json();
+  curFrameIdx = 0;
+  selectedPlayerId = null;
+  els.scrubber.max = Math.max(0, (DATA.frames || []).length - 1);
+  els.scrubber.value = 0;
+  renderOverview();
+  renderPlayers();
+  renderPossStrip();
+  renderTacticalSection();
+  renderPassSection();
+  updateFrameView();
+}
+
+document.querySelectorAll("#playerTable th[data-sort]").forEach(th => {
+  th.onclick = () => {
+    const k = th.dataset.sort;
+    if (sortKey === k) sortDesc = !sortDesc; else { sortKey = k; sortDesc = true; }
+    renderPlayers();
+  };
+});
+
+async function init() {
+  const res = await fetch("/api/matches");
+  const info = await res.json();
+  els.matchSelect.innerHTML = info.matches.map(m => `<option value="${m.id}">${m.id}</option>`).join("");
+  if (info.default) els.matchSelect.value = info.default;
+  els.matchSelect.onchange = () => loadMatch(els.matchSelect.value);
+  if (info.matches.length) await loadMatch(els.matchSelect.value || info.matches[0].id);
+}
+init();
+</script>
+</body>
+</html>

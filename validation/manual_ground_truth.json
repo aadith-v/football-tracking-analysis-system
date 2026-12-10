@@ -1,0 +1,486 @@
+{
+  "schema_version": "1.0",
+  "pitch_dimensions_m": {
+    "length": 105.0,
+    "width": 68.0,
+    "notes": "Standard FIFA 105m x 68m coordinates aligned with src/pitch_config.py (x=0 left goal, x=52.5 halfway line, center circle radius 9.15m, right penalty area x=88.5..105.0, y=13.84..54.16; left penalty area x=0.0..16.5, y=13.84..54.16; grass mow bands ~5.5m)."
+  },
+  "annotation_methodology": "Manual ground-truth pitch coordinates are estimated visually from extracted validation frames against exact FIFA pitch landmarks (center circle r=9.15m, halfway line x=52.5m, penalty box x=16.5m / x=88.5m, penalty arc r=9.15m from penalty spot, 6-yard box x=5.5m / x=99.5m, and mow bands ~5.5m). Measurements where sub-meter precision is not observable from broadcast perspective are explicitly marked approximate with uncertainty intervals.",
+  "videos": {
+    "videos/messi.mp4": {
+      "fps": 50.0,
+      "frame_count": 350,
+      "resolution": [3840, 2160],
+      "duration_s": 7.0,
+      "team_identities": {
+        "ARG": "Argentina (White/Sky-Blue striped kit)",
+        "ALG": "Algeria (Green kit)"
+      },
+      "broadcast_cuts": [
+        {
+          "frame_range": [306, 350],
+          "type": "close_up_zoom_cut",
+          "notes": "Camera cuts/zooms to close-up of Messi from wide tactical angle; few or zero true pitch landmarks visible in frames 315..350."
+        }
+      ],
+      "tracks": [
+        {
+          "label": "messi_arg_ball_carrier_#8",
+          "baseline_track_id": 8,
+          "manual_team": "ARG",
+          "manual_role": "player",
+          "category": "clearly_visible_ball_carrier",
+          "evaluation_frame_range": [1, 300],
+          "evaluation_duration_s": 5.98,
+          "annotations": [
+            {
+              "frame": 1,
+              "timestamp_s": 0.0,
+              "approx_pitch_xy_m": [79.0, 34.5],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Right half, ~26.5m right of halfway line (x=52.5m), ~9.5m left of penalty box (x=88.5m), near center-spot horizontal latitude (y=34.0m)."
+            },
+            {
+              "frame": 75,
+              "timestamp_s": 1.48,
+              "approx_pitch_xy_m": [81.0, 31.5],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Just outside upper penalty arc (~7.5m left of penalty box x=88.5m, slightly above y=34m)."
+            },
+            {
+              "frame": 150,
+              "timestamp_s": 2.98,
+              "approx_pitch_xy_m": [74.0, 35.5],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Receives ball ~12m right of center circle right edge (x=61.65m) and ~10.8m left of penalty arc apex (x=84.85m)."
+            },
+            {
+              "frame": 225,
+              "timestamp_s": 4.48,
+              "approx_pitch_xy_m": [80.0, 37.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Dribbling ~4.5m outside penalty arc (x=84.85m), near middle horizontal axis."
+            },
+            {
+              "frame": 300,
+              "timestamp_s": 5.98,
+              "approx_pitch_xy_m": [86.0, 44.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Driving toward lower edge of penalty arc near penalty box boundary (x=88.5m) before close-up cut."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 16.9,
+            "plausible_range_m": [14.0, 21.0],
+            "approximate": true,
+            "notes": "Sum of Euclidean segments across the 5 sampled landmark keyframes gives ~16.9m (approx 14-21m including curvature)."
+          }
+        },
+        {
+          "label": "alg_defender_#20",
+          "baseline_track_id": 20,
+          "manual_team": "ALG",
+          "manual_role": "player",
+          "category": "camera_pan_affected_defender",
+          "evaluation_frame_range": [75, 300],
+          "evaluation_duration_s": 4.5,
+          "annotations": [
+            {
+              "frame": 75,
+              "timestamp_s": 1.48,
+              "approx_pitch_xy_m": [88.5, 31.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Near right edge of frame aligned roughly with penalty area line x=88.5m."
+            },
+            {
+              "frame": 150,
+              "timestamp_s": 2.98,
+              "approx_pitch_xy_m": [82.0, 32.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Just left of penalty arc apex (x=84.85m) tracking forward."
+            },
+            {
+              "frame": 225,
+              "timestamp_s": 4.48,
+              "approx_pitch_xy_m": [86.5, 36.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Dropping back into penalty arc edge (x=84.85..88.5m)."
+            },
+            {
+              "frame": 300,
+              "timestamp_s": 5.98,
+              "approx_pitch_xy_m": [89.0, 42.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Overlapping defender inside/near penalty box edge."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 19.0,
+            "plausible_range_m": [15.0, 23.0],
+            "approximate": true,
+            "notes": "Sampled keyframe chords give ~19.0m across camera pan right->left->right."
+          }
+        },
+        {
+          "label": "arg_right_mid_#3",
+          "baseline_track_id": 3,
+          "manual_team": "ARG",
+          "manual_role": "player",
+          "category": "partial_occlusion_runner",
+          "evaluation_frame_range": [1, 300],
+          "evaluation_duration_s": 5.98,
+          "annotations": [
+            {
+              "frame": 1,
+              "timestamp_s": 0.0,
+              "approx_pitch_xy_m": [79.0, 47.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Right half lower quadrant, lower-right of center circle."
+            },
+            {
+              "frame": 75,
+              "timestamp_s": 1.48,
+              "approx_pitch_xy_m": [83.5, 42.5],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Just below penalty arc bottom edge."
+            },
+            {
+              "frame": 150,
+              "timestamp_s": 2.98,
+              "approx_pitch_xy_m": [76.5, 42.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Checked back slightly left of arc."
+            },
+            {
+              "frame": 225,
+              "timestamp_s": 4.48,
+              "approx_pitch_xy_m": [85.0, 45.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Near penalty arc / box bottom corner overlap with defender #155."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 22.4,
+            "plausible_range_m": [16.0, 26.0],
+            "approximate": true,
+            "notes": "Runs back and forth in right half-space."
+          }
+        },
+        {
+          "label": "arg_center_circle_#1",
+          "baseline_track_id": 1,
+          "manual_team": "ARG",
+          "manual_role": "player",
+          "category": "clear_landmark_circle_walk",
+          "evaluation_frame_range": [1, 119],
+          "evaluation_duration_s": 2.36,
+          "annotations": [
+            {
+              "frame": 1,
+              "timestamp_s": 0.0,
+              "approx_pitch_xy_m": [48.5, 27.0],
+              "uncertainty_m": 1.5,
+              "landmark_reference": "Inside upper-left quadrant of center circle (x=43.35..52.5, y=24.85..34.0)."
+            },
+            {
+              "frame": 75,
+              "timestamp_s": 1.48,
+              "approx_pitch_xy_m": [48.0, 21.5],
+              "uncertainty_m": 1.5,
+              "landmark_reference": "Walked upward just outside top arc of center circle (y=24.85m)."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 5.5,
+            "plausible_range_m": [4.5, 7.5],
+            "approximate": true,
+            "notes": "Clean 1.5-2.4s walk anchored directly to center circle arc before panning off-screen."
+          }
+        },
+        {
+          "label": "alg_to_arg_stitch_bug_#22",
+          "baseline_track_id": 22,
+          "manual_team": "ALG_then_ARG_ID_SWITCH_BUG",
+          "manual_role": "player",
+          "category": "id_fragmentation_and_wrong_stitch",
+          "evaluation_frame_range": [150, 300],
+          "evaluation_duration_s": 3.0,
+          "annotations": [
+            {
+              "frame": 150,
+              "timestamp_s": 2.98,
+              "approx_pitch_xy_m": [78.0, 46.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Algeria green player in lower right half."
+            },
+            {
+              "frame": 300,
+              "timestamp_s": 5.98,
+              "approx_pitch_xy_m": [91.5, 51.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Argentina white player inside lower penalty box — DIFFERENT player wrongly stitched to Algeria ID #22 in baseline!"
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": null,
+            "plausible_range_m": null,
+            "approximate": true,
+            "notes": "Cross-team stitching defect case in baseline; Algeria player #22 must NOT stitch onto Argentina player at frame 300."
+          }
+        }
+      ]
+    },
+    "videos/NeymarFoul.mp4": {
+      "fps": 30.0,
+      "frame_count": 234,
+      "resolution": [1920, 1080],
+      "duration_s": 7.8,
+      "team_identities": {
+        "ARG": "Argentina (White/Sky-Blue kit)",
+        "BRA": "Brazil (Yellow kit)",
+        "REF": "Referee (Black kit)"
+      },
+      "broadcast_cuts": [
+        {
+          "frame_range": [1, 3],
+          "type": "replay_scene_cut",
+          "notes": "Frame 1 shows penalty area after foul (Neymar on ground near x=38m); Frame 2 is a 1-frame transition; Frame 3 cuts to wide midfield replay build-up."
+        }
+      ],
+      "tracks": [
+        {
+          "label": "arg_runner_#13_post_cut_freeze_bug",
+          "baseline_track_id": 13,
+          "manual_team": "ARG",
+          "manual_role": "player",
+          "category": "camera_cut_kalman_freeze_bug",
+          "evaluation_frame_range": [3, 234],
+          "evaluation_duration_s": 7.7,
+          "annotations": [
+            {
+              "frame": 1,
+              "timestamp_s": 0.0,
+              "approx_pitch_xy_m": [31.0, 46.3],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Pre-cut shot in front of left penalty box."
+            },
+            {
+              "frame": 45,
+              "timestamp_s": 1.47,
+              "approx_pitch_xy_m": [54.5, 52.5],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Post-cut wide shot: Argentina #13 just right of halfway line (x=52.5m) in lower half (~9.5m below center circle bottom edge y=43.15m)."
+            },
+            {
+              "frame": 90,
+              "timestamp_s": 2.97,
+              "approx_pitch_xy_m": [44.5, 56.5],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Lower half near left edge of center circle x=43.35m, roughly halfway between center circle (y=43.15m) and bottom touchline (y=68m)."
+            },
+            {
+              "frame": 140,
+              "timestamp_s": 4.63,
+              "approx_pitch_xy_m": [42.0, 58.0],
+              "uncertainty_m": 3.0,
+              "landmark_reference": "Lower half ~2 mow bands left of halfway line (perspective foreshortening toward touchline); system projected y=66.7m (~8m bottom-edge extrapolation drift)."
+            },
+            {
+              "frame": 190,
+              "timestamp_s": 6.3,
+              "approx_pitch_xy_m": [40.5, 58.5],
+              "uncertainty_m": 3.0,
+              "landmark_reference": "Lower half outside penalty area."
+            },
+            {
+              "frame": 233,
+              "timestamp_s": 7.73,
+              "approx_pitch_xy_m": [39.0, 58.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "~4 mow bands (~22m) right of left penalty box edge (x=16.5m) in lower half."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 21.3,
+            "plausible_range_m": [20.0, 32.0],
+            "approximate": true,
+            "notes": "Post-cut sprint frames 3..234 covers ~21-30m along true pitch coordinates (system: 38.47m, inflated ~7-10m by y-extrapolation drift at frames 90..150; baseline had 0.00m due to Kalman freeze)."
+          }
+        },
+        {
+          "label": "bra_bottom_runner_#26",
+          "baseline_track_id": 26,
+          "manual_team": "BRA",
+          "manual_role": "player",
+          "category": "clearly_visible_touchline_runner",
+          "evaluation_frame_range": [3, 234],
+          "evaluation_duration_s": 7.7,
+          "annotations": [
+            {
+              "frame": 45,
+              "timestamp_s": 1.47,
+              "approx_pitch_xy_m": [47.5, 64.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "~1 mow band left of halfway line (x=52.5m), near bottom touchline."
+            },
+            {
+              "frame": 90,
+              "timestamp_s": 2.97,
+              "approx_pitch_xy_m": [40.5, 64.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "~2.2 mow bands left of halfway line, near bottom touchline."
+            },
+            {
+              "frame": 140,
+              "timestamp_s": 4.63,
+              "approx_pitch_xy_m": [37.0, 63.5],
+              "uncertainty_m": 3.0,
+              "landmark_reference": "~3 mow bands left of halfway line near bottom touchline (clamped at 67.9m by homography)."
+            },
+            {
+              "frame": 233,
+              "timestamp_s": 7.73,
+              "approx_pitch_xy_m": [32.5, 62.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "~3 mow bands (~16m) right of left penalty box edge (x=16.5m) near bottom touchline."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 15.3,
+            "plausible_range_m": [22.0, 32.0],
+            "approximate": true,
+            "notes": "Starts ~57.5m on frame 3 and reaches ~32.5m by frame 233 (~25m net displacement over full clip; +5-10m extra from touchline y-clamping wobble)."
+          }
+        },
+        {
+          "label": "arg_upper_defender_#29",
+          "baseline_track_id": 29,
+          "manual_team": "ARG",
+          "manual_role": "player",
+          "category": "camera_pan_clean_track",
+          "evaluation_frame_range": [3, 234],
+          "evaluation_duration_s": 7.7,
+          "annotations": [
+            {
+              "frame": 45,
+              "timestamp_s": 1.47,
+              "approx_pitch_xy_m": [39.0, 37.5],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Left of center circle near central horizontal latitude (center spot y=34.0m), just below #27."
+            },
+            {
+              "frame": 140,
+              "timestamp_s": 4.63,
+              "approx_pitch_xy_m": [29.5, 46.5],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "~2.3 mow bands right of left penalty box line (x=16.5m), aligned near penalty box lower half."
+            },
+            {
+              "frame": 233,
+              "timestamp_s": 7.73,
+              "approx_pitch_xy_m": [23.5, 50.5],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "~1.3 mow bands (~7m) right of left penalty box line (x=16.5m), just above bottom corner of penalty box (y=54.16m)."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 20.3,
+            "plausible_range_m": [25.0, 34.0],
+            "approximate": true,
+            "notes": "Includes ~7m between frame 3 (x~45m) and frame 45 (~39m), so full clip path is ~27-32m (system: 30.97m)."
+          }
+        },
+        {
+          "label": "arg_mid_circle_runner_#39",
+          "baseline_track_id": 39,
+          "manual_team": "ARG",
+          "manual_role": "player",
+          "category": "long_diagonal_sprint",
+          "evaluation_frame_range": [7, 234],
+          "evaluation_duration_s": 7.57,
+          "annotations": [
+            {
+              "frame": 45,
+              "timestamp_s": 1.47,
+              "approx_pitch_xy_m": [62.0, 40.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Right edge of center circle (x=61.65m), lower-middle quadrant (y~40m)."
+            },
+            {
+              "frame": 90,
+              "timestamp_s": 2.97,
+              "approx_pitch_xy_m": [53.5, 40.0],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Just right of halfway line (x=52.5m) inside lower-middle center circle (above y=43.15m)."
+            },
+            {
+              "frame": 140,
+              "timestamp_s": 4.63,
+              "approx_pitch_xy_m": [44.0, 40.5],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "Near left edge of center circle (x=43.35m)."
+            },
+            {
+              "frame": 233,
+              "timestamp_s": 7.73,
+              "approx_pitch_xy_m": [35.5, 38.5],
+              "uncertainty_m": 2.0,
+              "landmark_reference": "~8m left of center circle into middle latitude (~38.5m)."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 26.7,
+            "plausible_range_m": [34.0, 42.0],
+            "approximate": true,
+            "notes": "Starts ~71.5m on frame 7 before frame 45 (~62m), totaling ~35-41m across 7.6s (system: 42.71m)."
+          }
+        },
+        {
+          "label": "bra_ball_carrier_#35_team_flip",
+          "baseline_track_id": 35,
+          "manual_team": "BRA",
+          "manual_role": "player",
+          "category": "team_flip_and_occlusion_near_ball",
+          "evaluation_frame_range": [3, 234],
+          "evaluation_duration_s": 7.7,
+          "annotations": [
+            {
+              "frame": 45,
+              "timestamp_s": 1.47,
+              "approx_pitch_xy_m": [52.0, 56.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Just left of halfway line (x=52.5m), lower half below center circle."
+            },
+            {
+              "frame": 90,
+              "timestamp_s": 2.97,
+              "approx_pitch_xy_m": [47.5, 58.0],
+              "uncertainty_m": 3.0,
+              "landmark_reference": "Dribbling lower-left below center circle."
+            },
+            {
+              "frame": 140,
+              "timestamp_s": 4.63,
+              "approx_pitch_xy_m": [43.0, 59.0],
+              "uncertainty_m": 3.0,
+              "landmark_reference": "Tightly marking/dueling Argentina #13 (system homography drifted to y=66.2m)."
+            },
+            {
+              "frame": 233,
+              "timestamp_s": 7.73,
+              "approx_pitch_xy_m": [36.5, 54.0],
+              "uncertainty_m": 2.5,
+              "landmark_reference": "Right of penalty box lower-edge latitude near foul spot."
+            }
+          ],
+          "manual_path_distance_estimate_m": {
+            "point_to_point_sampled_m": 16.9,
+            "plausible_range_m": [21.0, 32.0],
+            "approximate": true,
+            "notes": "Starts ~57.5m on frame 3; baseline flipped Brazil yellow between Team B & Team A repeatedly, whereas fixed vote-stabilized classifier held Team B [1] cleanly on all 216/216 detections."
+          }
+        }
+      ]
+    }
+  }
+}

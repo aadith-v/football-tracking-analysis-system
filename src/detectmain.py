@@ -23,6 +23,7 @@ from ultralytics import YOLO
 from analytics import FootballAnalyticsState, extract_dynamic_boxes
 from camera_motion import CameraMotionEstimator, warp_point_3x3
 from perf_monitor import PerformanceMonitor
+from tactical_engine import TacticalIntelligenceEngine
 from video_io import VideoExporter, VideoFrameReader
 from visualizer import draw_frame_analytics, resize_for_display
 
@@ -57,6 +58,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fp32", action="store_true", help="Force FP32 inference instead of FP16 on CUDA")
     parser.add_argument("--display-width", type=int, default=1280, help="Max width for OpenCV display window (0 disables display resizing)")
     parser.add_argument("--no-display", action="store_true", help="Disable OpenCV GUI windows")
+    parser.add_argument("--dashboard", action="store_true", help="Launch Coach Analytics Dashboard after processing")
     parser.add_argument("--warmup-frames", type=int, default=5, help="Initial frames excluded from performance averages")
     parser.add_argument("--max-frames", type=int, default=0, help="Optional limit on number of frames to process (0 = full video)")
     parser.add_argument("--debug", action="store_true", help="Enable periodic debug logging")
@@ -156,11 +158,29 @@ def save_telemetry_json(
     reader: VideoFrameReader,
     perf: PerformanceMonitor,
     state: FootballAnalyticsState,
+    tactical_engine: TacticalIntelligenceEngine | None = None,
 ):
-    """Persist structured frame-by-frame telemetry and Milestone 2 player summary."""
+    """Persist structured frame-by-frame telemetry, Milestone 2 stats, and Milestone 3 tactical reports."""
     telemetry_path.parent.mkdir(parents=True, exist_ok=True)
     summary = perf.get_summary()
     player_summary = state.build_player_summary()
+    stem = Path(args.video).stem
+
+    tactical_bundle = None
+    if tactical_engine is not None:
+        tactical_bundle = tactical_engine.finalize_summary(
+            state.telemetry_frames,
+            state.player_roles,
+            state.player_teams,
+            state.attack_dir_estimator.team_a_dir,
+            state.attack_dir_estimator.team_b_dir,
+        )
+        if len(tactical_engine.frame_records) == len(state.telemetry_frames):
+            for t_fr, m3_fr in zip(state.telemetry_frames, tactical_engine.frame_records):
+                t_fr["tactical"] = m3_fr
+
+        tactical_engine.export_milestone3_files(Path("outputs") / "milestone3", stem, tactical_bundle)
+
     payload = {
         "metadata": {
             "video": args.video,
@@ -175,10 +195,14 @@ def save_telemetry_json(
             "homography_valid_pct": round(summary["homography_valid_pct"], 2),
             "ball_detected_frames": state.ball_detected_frames,
             "unique_player_ids": len(state.player_positions),
+            "attack_dir_team_a": state.attack_dir_estimator.team_a_dir,
+            "attack_dir_team_b": state.attack_dir_estimator.team_b_dir,
+            "attack_dir_evidence": state.attack_dir_estimator.evidence,
             "mode": "full_accuracy",
         },
         "summary": {
             "player_stats": player_summary,
+            "tactical": tactical_bundle,
         },
         "frames": state.telemetry_frames,
     }
@@ -186,7 +210,7 @@ def save_telemetry_json(
         json.dump(payload, fp)
     print(f"Saved telemetry: {telemetry_path} ({len(state.telemetry_frames)} frames)")
 
-    csv_path = telemetry_path.with_name(f"{Path(args.video).stem}_player_stats.csv")
+    csv_path = telemetry_path.with_name(f"{stem}_player_stats.csv")
     if player_summary:
         with open(csv_path, "w", newline="", encoding="utf-8") as cfp:
             writer = csv.DictWriter(cfp, fieldnames=list(player_summary[0].keys()))
@@ -480,6 +504,8 @@ def main():
     exporter = None
     pitch_exporter = None
     if output_path is not None:
+        if Path(output_path).exists():
+            print(f"[Notice] Overwriting existing export at {output_path}")
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
         export_fps = args.output_fps if args.output_fps else reader.fps
         export_size = (
@@ -519,6 +545,7 @@ def main():
         target_id=args.target_id,
         record_telemetry=not args.no_telemetry,
     )
+    tactical_engine = TacticalIntelligenceEngine(fps=reader.fps)
     camera_estimator = CameraMotionEstimator(work_width=args.cmc_width)
     perf = PerformanceMonitor(
         source_fps=reader.fps,
@@ -535,6 +562,7 @@ def main():
     heatmap_modes = ["all", "team_a", "team_b", "off"]
     heatmap_idx = 0
     show_kp_labels = False
+    show_team_shape = True
     paused = False
     user_aborted = False
 
@@ -580,9 +608,12 @@ def main():
                 )
                 t_b1 = time.perf_counter()
 
-                # 3. Adaptive pitch keypoint detection + strict landmark homography evaluation
+                # 3. Adaptive pitch keypoint detection + strict landmark homography evaluation (skip on close-up)
                 t_k0 = time.perf_counter()
-                need_pitch = (
+                closeup_pre = state.is_closeup_boxes(player_results[0], reader.height)
+                if closeup_pre and state.last_scene is not None:
+                    state.last_scene.projection_allowed = False
+                need_pitch = (not closeup_pre) and (
                     args.pitch_interval <= 1
                     or state.homography_matrix is None
                     or frames_since_pitch >= args.pitch_interval
@@ -596,7 +627,9 @@ def main():
                         half=use_fp16,
                         verbose=False,
                     )
-                    H_new, valid_h = state.evaluate_pitch_homography(pitch_results[0])
+                    H_new, valid_h = state.evaluate_pitch_homography(
+                        pitch_results[0], frame_w=reader.width, frame_h=reader.height
+                    )
                     camera_estimator.update_pitch_reference(frame)
                     frames_since_pitch = 0
                 else:
@@ -618,13 +651,15 @@ def main():
                 )
                 t_c1 = time.perf_counter()
 
-                # If camera cut detected and pitch model skipped this frame, run pitch detection immediately
-                if cmc_res.is_camera_cut and not need_pitch:
+                # If camera cut detected and pitch model skipped this frame, run pitch detection immediately (unless close-up)
+                if cmc_res.is_camera_cut and not need_pitch and not closeup_pre:
                     t_k_cut0 = time.perf_counter()
                     pitch_results = pitch_model.predict(
                         frame, imgsz=args.pitch_imgsz, half=use_fp16, verbose=False
                     )
-                    H_new, valid_h = state.evaluate_pitch_homography(pitch_results[0])
+                    H_new, valid_h = state.evaluate_pitch_homography(
+                        pitch_results[0], frame_w=reader.width, frame_h=reader.height
+                    )
                     camera_estimator.update_pitch_reference(frame)
                     frames_since_pitch = 0
                     need_pitch = True
@@ -632,7 +667,7 @@ def main():
 
                 # 5. Commit homography & apply 3x3 camera compensation + dual-coordinate analytics
                 t_a0 = time.perf_counter()
-                state.commit_homography(H_new, valid_h, cmc_res)
+                state.commit_homography(H_new, valid_h, cmc_res, allow_recalibration=not closeup_pre)
                 state.apply_camera_motion(cmc_res)
                 ball_state = state.process_ball(
                     ball_results[0],
@@ -642,6 +677,14 @@ def main():
                 )
                 players_data, pitch_players, pitch_ball = state.process_players(
                     frame, player_results[0], player_model.names, frame_index, ball_state=ball_state
+                )
+                tac_out = tactical_engine.step(
+                    frame_index=frame_index,
+                    ball_state=ball_state,
+                    players_data=players_data,
+                    attack_dir_a=state.attack_dir_estimator.team_a_dir,
+                    attack_dir_b=state.attack_dir_estimator.team_b_dir,
+                    projection_allowed=bool(state.last_scene and state.last_scene.projection_allowed),
                 )
                 t_a1 = time.perf_counter()
 
@@ -659,6 +702,8 @@ def main():
                     show_heatmap=(hm_mode != "off"),
                     heatmap_mode=hm_mode,
                     show_kp_labels=show_kp_labels,
+                    tactical_out=tac_out,
+                    show_team_shape=show_team_shape,
                 )
                 t_d1 = time.perf_counter()
 
@@ -677,6 +722,8 @@ def main():
                             heatmap_idx = (heatmap_idx + 1) % len(heatmap_modes)
                         elif key in (ord("k"), ord("K")):
                             show_kp_labels = not show_kp_labels
+                        elif key in (ord("s"), ord("S")):
+                            show_team_shape = not show_team_shape
                         elif key in (ord("p"), ord("P")):
                             paused = not paused
                             if not paused:
@@ -756,7 +803,9 @@ def main():
 
     if not args.no_telemetry and state.telemetry_frames:
         telemetry_path = Path("outputs") / f"{stem}_telemetry.json"
-        summary_rows = save_telemetry_json(telemetry_path, args, reader, perf, state)
+        summary_rows = save_telemetry_json(
+            telemetry_path, args, reader, perf, state, tactical_engine=tactical_engine
+        )
         if summary_rows:
             print("\n=== Top-5 Calibrated Player Metrics (from Pitch Coordinates) ===")
             for r in summary_rows[:5]:
@@ -765,6 +814,10 @@ def main():
                     f"dist={r['distance_m']:5.1f} m | avg={r['avg_speed_kmh']:4.1f} km/h | "
                     f"max={r['max_speed_kmh']:4.1f} km/h | thirds D/M/A={r['def_third_pct']:.0f}/{r['mid_third_pct']:.0f}/{r['att_third_pct']:.0f}%"
                 )
+
+    if getattr(args, "dashboard", False) and not args.no_telemetry:
+        from dashboard import launch_dashboard
+        launch_dashboard(Path("outputs") / f"{stem}_telemetry.json", open_browser=not args.no_display)
 
     if (
         not user_aborted
