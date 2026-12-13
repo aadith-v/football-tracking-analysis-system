@@ -165,6 +165,7 @@
           <div style="display:flex;gap:6px;">
             <button id="btnShapeToggle" class="active">Shape Hulls</button>
             <button id="btnPathToggle" class="active">Selected Path</button>
+            <button id="btnHeatToggle">Heatmap</button>
           </div>
         </div>
         <canvas id="pitchCanvas" width="760" height="492"></canvas>
@@ -281,6 +282,7 @@ let curFrameIdx = 0;
 let selectedPlayerId = null;
 let showShapes = true;
 let showSelectedPath = true;
+let showHeatmapOverlay = false;
 let sortKey = "distance_m";
 let sortDesc = true;
 let syncingFromVideo = false;
@@ -325,6 +327,11 @@ document.getElementById("btnShapeToggle").onclick = (e) => {
 document.getElementById("btnPathToggle").onclick = (e) => {
   showSelectedPath = !showSelectedPath;
   e.target.classList.toggle("active", showSelectedPath);
+  drawPitchAtFrame(curFrameIdx);
+};
+document.getElementById("btnHeatToggle").onclick = (e) => {
+  showHeatmapOverlay = !showHeatmapOverlay;
+  e.target.classList.toggle("active", showHeatmapOverlay);
   drawPitchAtFrame(curFrameIdx);
 };
 els.confFilter.oninput = () => {
@@ -403,6 +410,50 @@ function drawPitchAtFrame(idx) {
   }
 
   const tac = fr.tactical || {};
+  if (showHeatmapOverlay) {
+    const nx = 21, ny = 14;
+    const bins = new Float32Array(nx * ny);
+    let maxBin = 0;
+    for (let i = 0; i <= idx; i++) {
+      const f = DATA.frames[i];
+      if (!f.projection_allowed) continue;
+      for (const pl of (f.players || [])) {
+        if (!pl.pitch_xy) continue;
+        if (selectedPlayerId !== null && pl.id !== selectedPlayerId) continue;
+        const bx = Math.max(0, Math.min(nx - 1, Math.floor((pl.pitch_xy[0] / 105) * nx)));
+        const by = Math.max(0, Math.min(ny - 1, Math.floor((pl.pitch_xy[1] / 68) * ny)));
+        const v = (bins[by * nx + bx] += 1);
+        if (v > maxBin) maxBin = v;
+      }
+    }
+    if (maxBin > 0) {
+      const cellW = (mx(105) - mx(0)) / nx;
+      const cellH = (my(68) - my(0)) / ny;
+      const rad = Math.max(cellW, cellH) * 1.15;
+      for (let by = 0; by < ny; by++) {
+        for (let bx = 0; bx < nx; bx++) {
+          const val = bins[by * nx + bx];
+          if (val <= 0) continue;
+          const norm = Math.sqrt(val / maxBin);
+          const cx = mx((bx + 0.5) * (105 / nx));
+          const cy = my((by + 0.5) * (68 / ny));
+          const grad = ctx.createRadialGradient(cx, cy, 1, cx, cy, rad);
+          if (norm > 0.65) {
+            grad.addColorStop(0, `rgba(239, 68, 68, ${(0.55 * norm).toFixed(2)})`);
+            grad.addColorStop(1, "rgba(239, 68, 68, 0)");
+          } else if (norm > 0.3) {
+            grad.addColorStop(0, `rgba(250, 204, 21, ${(0.48 * norm).toFixed(2)})`);
+            grad.addColorStop(1, "rgba(250, 204, 21, 0)");
+          } else {
+            grad.addColorStop(0, `rgba(34, 197, 94, ${(0.42 * norm).toFixed(2)})`);
+            grad.addColorStop(1, "rgba(34, 197, 94, 0)");
+          }
+          ctx.fillStyle = grad;
+          ctx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
+        }
+      }
+    }
+  }
   if (showShapes) {
     for (const [shp, stroke, fill] of [
       [tac.shape_a, "#3b82f6", "rgba(59,130,246,0.12)"],

@@ -191,12 +191,14 @@ class FootballAnalyticsState:
         self._player_outlier_streak: dict[int, tuple[int, tuple[float, float]]] = {}
         self._id_remap: dict[int, int] = {}
 
-        # Grass-masked team classification
+        # Grass-masked team classification & dual-zone Re-ID appearance
         self.player_colors: dict[int, list[float]] = {}
+        self._player_shorts_colors: dict[int, list[float]] = {}
         self.player_teams: dict[int, int] = {}
         self._player_team_votes: dict[int, list[int]] = {}  # [votes_team_a, votes_team_b]
         self._team_centers: np.ndarray | None = None
         self._team_centers_lab: np.ndarray | None = None
+        self._team_cluster_spreads_lab: tuple[float, float] | None = None
         self._last_kmeans_color_count = 0
 
         # Dual-coordinate Ball Tracking
@@ -319,6 +321,32 @@ class FootballAnalyticsState:
                         and self.calibration_age <= self.geometry_thresholds.max_prop_med_age_frames
                     ):
                         return None, False
+
+                    # Reject one-sided touchline extrapolation spikes when high-confidence CMC propagation is available
+                    if (
+                        self.homography_matrix is not None
+                        and self.last_cmc_result is not None
+                        and self.last_cmc_result.reliable
+                        and self.last_cmc_result.confidence >= 0.80
+                        and self.calibration_age <= 8
+                        and hq.inlier_pitch_bounds is not None
+                    ):
+                        px_min, py_min, px_max, py_max = hq.inlier_pitch_bounds
+                        if py_max < 48.0 or py_min > 20.0:
+                            try:
+                                M_inv = np.linalg.inv(self.last_cmc_result.transform_3x3)
+                                H_prop = self.homography_matrix @ M_inv
+                                if abs(float(H_prop[2, 2])) > 1e-8:
+                                    H_prop = H_prop / H_prop[2, 2]
+                                    probe_y = float(fh * 0.88) if py_max < 48.0 else float(fh * 0.30)
+                                    probe_pt = np.array([[[fw * 0.5, probe_y]]], dtype=np.float32)
+                                    p_new = cv2.perspectiveTransform(probe_pt, H)[0][0]
+                                    p_prop = cv2.perspectiveTransform(probe_pt, H_prop)[0][0]
+                                    drift = math.hypot(float(p_new[0] - p_prop[0]), float(p_new[1] - p_prop[1]))
+                                    if drift > 3.5:
+                                        return None, False
+                            except Exception:
+                                pass
 
                     self.last_homography_inliers = inliers
                     self.last_homography_rmse = rmse
@@ -724,8 +752,9 @@ class FootballAnalyticsState:
         pitch_xy: tuple[float, float] | None,
         color_bgr: list[float] | None,
         used_ids_this_frame: set[int],
+        shorts_bgr: list[float] | None = None,
     ) -> int:
-        """Stitch fragmented ByteTrack IDs using role, pitch proximity, and jersey similarity."""
+        """Stitch fragmented ByteTrack IDs using role, pitch proximity, and torso+shorts similarity."""
         if raw_id in self._id_remap:
             mapped = self._id_remap[raw_id]
             if mapped not in used_ids_this_frame:
@@ -739,11 +768,13 @@ class FootballAnalyticsState:
             best_score = 1e9
             px, py = pitch_xy
             c_arr = np.asarray(color_bgr, dtype=np.float32) if color_bgr is not None else None
+            s_arr = np.asarray(shorts_bgr, dtype=np.float32) if shorts_bgr is not None else None
 
-            max_gap = min(45, max(10, int(round(self.fps * 1.0))))
+            short_max_gap = min(45, max(10, int(round(self.fps * 1.0))))
+            ext_max_gap = min(90, max(20, int(round(self.fps * 2.0))))
             for old_tid, last_frame in self._player_last_seen.items():
                 gap = frame_index - last_frame
-                if gap < 2 or gap > max_gap or old_tid in used_ids_this_frame:
+                if gap < 2 or gap > ext_max_gap or old_tid in used_ids_this_frame:
                     continue
                 if self.player_roles.get(old_tid) != role:
                     continue
@@ -752,27 +783,42 @@ class FootballAnalyticsState:
                     continue
 
                 dt_s = gap / self.fps
-                max_sprint_m = 1.2 + 9.0 * dt_s
+                is_ext = gap > short_max_gap
+                max_sprint_m = (1.2 + 7.5 * dt_s) if is_ext else (1.2 + 9.0 * dt_s)
                 dist_m = math.hypot(px - old_pitch[0], py - old_pitch[1])
                 if dist_m > max_sprint_m:
                     continue
 
                 col_penalty = 0.0
-                if role == "player" and c_arr is not None:
-                    old_col = self.player_colors.get(old_tid)
-                    if old_col is not None:
-                        col_dist = float(np.linalg.norm(c_arr - np.asarray(old_col, dtype=np.float32)))
-                        lab_pair = _bgr_to_weighted_lab([c_arr.tolist(), list(old_col)])
-                        lab_dist = float(np.linalg.norm(lab_pair[0] - lab_pair[1]))
-                        if col_dist > 40.0 or lab_dist > 30.0:
+                if role == "player":
+                    if is_ext and c_arr is None:
+                        continue
+                    if c_arr is not None:
+                        old_col = self.player_colors.get(old_tid)
+                        if old_col is None and is_ext:
                             continue
-                        if self._team_centers_lab is not None and old_tid in self.player_teams:
-                            d0 = float(np.linalg.norm(lab_pair[0] - self._team_centers_lab[0]))
-                            d1 = float(np.linalg.norm(lab_pair[0] - self._team_centers_lab[1]))
-                            cand_team = 0 if d0 <= d1 else 1
-                            if cand_team != self.player_teams[old_tid]:
+                        if old_col is not None:
+                            col_dist = float(np.linalg.norm(c_arr - np.asarray(old_col, dtype=np.float32)))
+                            lab_pair = _bgr_to_weighted_lab([c_arr.tolist(), list(old_col)])
+                            lab_dist = float(np.linalg.norm(lab_pair[0] - lab_pair[1]))
+                            max_col = 26.0 if is_ext else 40.0
+                            max_lab = 18.0 if is_ext else 30.0
+                            if col_dist > max_col or lab_dist > max_lab:
                                 continue
-                        col_penalty = col_dist * 0.05
+                            if self._team_centers_lab is not None and old_tid in self.player_teams:
+                                d0 = float(np.linalg.norm(lab_pair[0] - self._team_centers_lab[0]))
+                                d1 = float(np.linalg.norm(lab_pair[0] - self._team_centers_lab[1]))
+                                cand_team = 0 if d0 <= d1 else 1
+                                if cand_team != self.player_teams[old_tid]:
+                                    continue
+                            col_penalty = col_dist * 0.05
+                    if s_arr is not None and old_tid in self._player_shorts_colors:
+                        old_sh = self._player_shorts_colors[old_tid]
+                        sh_pair = _bgr_to_weighted_lab([s_arr.tolist(), list(old_sh)])
+                        sh_lab_dist = float(np.linalg.norm(sh_pair[0] - sh_pair[1]))
+                        if sh_lab_dist > (22.0 if is_ext else 38.0):
+                            continue
+                        col_penalty += sh_lab_dist * 0.03
 
                 score = dist_m + col_penalty
                 if score < best_score:
@@ -824,9 +870,11 @@ class FootballAnalyticsState:
                 float(np.linalg.norm(c_lab - self._team_centers_lab[1])),
             )
             c_light = float(c_lab[0]) / 0.45
-            # E.g. black/dark kit against two bright/colored teams (or mixed ref signal) -> mark UNKNOWN rather than polluting Team A/B
-            if d_min > 55.0 and l0 > 95.0 and l1 > 95.0 and c_light < 72.0:
-                if total_obs >= 5 or counts.get("referee", 0) >= 1:
+            # Statistical team-cluster outlier gate for lone non-team-kit entities (e.g. black-kit ref between bright teams)
+            if l0 > 110.0 and l1 > 110.0 and c_light < 92.0:
+                sp_min = min(self._team_cluster_spreads_lab) if self._team_cluster_spreads_lab else 14.0
+                outlier_thresh = max(42.0, 2.5 * sp_min)
+                if (d_min > outlier_thresh and len(self.player_teams) >= 8) or (d_min > 48.0 and (total_obs >= 5 or counts.get("referee", 0) >= 1)):
                     return "unknown"
 
         prev_role = self.player_roles.get(track_id)
@@ -1022,12 +1070,17 @@ class FootballAnalyticsState:
                 foot_pos = (cx, y2)
 
                 torso_bbox = None
+                shorts_bbox = None
                 if label == "player":
                     cw, ch = x2 - x1, y2 - y1
                     jy1, jy2 = y1 + int(ch * 0.18), y1 + int(ch * 0.52)
                     jx1, jx2 = x1 + int(cw * 0.22), x1 + int(cw * 0.78)
                     if jy2 > jy1 and jx2 > jx1:
                         torso_bbox = (jx1, jy1, jx2, jy2)
+                    sy1, sy2 = y1 + int(ch * 0.54), y1 + int(ch * 0.78)
+                    sx1, sx2 = x1 + int(cw * 0.24), x1 + int(cw * 0.76)
+                    if sy2 > sy1 and sx2 > sx1:
+                        shorts_bbox = (sx1, sy1, sx2, sy2)
 
                 raw_entries.append(
                     {
@@ -1036,9 +1089,11 @@ class FootballAnalyticsState:
                         "det_conf": float(conf),
                         "bbox": (x1, y1, x2, y2),
                         "torso_bbox": torso_bbox,
+                        "shorts_bbox": shorts_bbox,
                         "center": (cx, cy),
                         "foot": foot_pos,
                         "color": None,
+                        "shorts_color": None,
                         "color_occluded": False,
                     }
                 )
@@ -1051,6 +1106,10 @@ class FootballAnalyticsState:
                 entry["color_occluded"] = _torso_overlap_ratio(tbox, all_bboxes, idx) > 0.15
                 jx1, jy1, jx2, jy2 = tbox
                 entry["color"] = extract_jersey_color_bgr(frame_bgr[jy1:jy2, jx1:jx2])
+            sbox = entry["shorts_bbox"]
+            if sbox is not None:
+                sx1, sy1, sx2, sy2 = sbox
+                entry["shorts_color"] = extract_jersey_color_bgr(frame_bgr[sy1:sy2, sx1:sx2])
 
         # Support synthetic/external homography injection in unit tests seamlessly
         if self.homography_matrix is not None and self.homography_quality is None:
@@ -1113,6 +1172,7 @@ class FootballAnalyticsState:
                 raw_pitch_xy,
                 entry["color"],
                 used_ids_this_frame,
+                shorts_bgr=entry["shorts_color"],
             )
             if track_id in used_ids_this_frame:
                 continue
@@ -1137,6 +1197,17 @@ class FootballAnalyticsState:
                         0.7 * old_c[1] + 0.3 * new_c[1],
                         0.7 * old_c[2] + 0.3 * new_c[2],
                     ]
+                if entry["shorts_color"] is not None:
+                    if track_id not in self._player_shorts_colors:
+                        self._player_shorts_colors[track_id] = entry["shorts_color"]
+                    elif not entry["color_occluded"]:
+                        os_c = self._player_shorts_colors[track_id]
+                        ns_c = entry["shorts_color"]
+                        self._player_shorts_colors[track_id] = [
+                            0.7 * os_c[0] + 0.3 * ns_c[0],
+                            0.7 * os_c[1] + 0.3 * ns_c[1],
+                            0.7 * os_c[2] + 0.3 * ns_c[2],
+                        ]
             elif role != "player" and track_id in self.player_teams:
                 self.player_teams.pop(track_id, None)
 
@@ -1391,6 +1462,9 @@ class FootballAnalyticsState:
         idx0 = 0 if remap[0] == 0 else 1
         idx1 = 1 - idx0
         self._team_centers_lab = np.asarray([lab_centers[idx0], lab_centers[idx1]], dtype=np.float32)
+        sp0 = float(np.median(np.linalg.norm(lab_data[labels == idx0] - lab_centers[idx0], axis=1))) if np.any(labels == idx0) else 14.0
+        sp1 = float(np.median(np.linalg.norm(lab_data[labels == idx1] - lab_centers[idx1], axis=1))) if np.any(labels == idx1) else 14.0
+        self._team_cluster_spreads_lab = (max(10.0, sp0), max(10.0, sp1))
         bgr_c0 = bgr_data[labels == idx0].mean(axis=0) if np.any(labels == idx0) else np.zeros(3, dtype=np.float32)
         bgr_c1 = bgr_data[labels == idx1].mean(axis=0) if np.any(labels == idx1) else np.zeros(3, dtype=np.float32)
         self._team_centers = np.asarray([bgr_c0, bgr_c1], dtype=np.float32)

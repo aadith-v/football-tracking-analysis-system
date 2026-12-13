@@ -218,6 +218,102 @@ def test_attack_direction_and_halftime_reversal():
     assert da == -1 and db == 1, f"Failed to detect half-time side reversal! got da={da}, db={db}"
 
 
+def test_dual_zone_extended_reid_stitch():
+    """Extended 1.4s occlusion stitches only when BOTH torso and shorts colors match cleanly."""
+    st = FootballAnalyticsState(fps=25.0, frame_width=1050, team_update_interval=1)
+    st.homography_matrix = np.diag([0.1, 0.1, 1.0]).astype(np.float64)
+    names = {1: "goalkeeper", 2: "player", 3: "referee"}
+    img = np.full((680, 1050, 3), (40, 145, 45), dtype=np.uint8)
+    # Track 10: white torso + blue shorts; plus anchor opponent (red torso + red shorts) for KMeans
+    img[200:254, 400:440] = (232, 232, 228)
+    img[254:300, 400:440] = (200, 70, 35)
+    img[200:254, 100:140] = (30, 30, 220)
+    img[254:300, 100:140] = (30, 30, 220)
+
+    for f in range(1, 11):
+        dets = [
+            (10, 2, 0.92, (400, 200, 440, 300)),
+            (2, 2, 0.92, (100, 200, 140, 300)),
+        ]
+        st.process_players(img, _make_player_res(dets), names, f)
+
+    # Disappear for 35 frames (1.4s > 1.0s baseline, <= 2.0s extended gate)
+    for f in range(11, 45):
+        st.process_players(img, _make_player_res([(2, 2, 0.92, (100, 200, 140, 300))]), names, f)
+
+    # Frame 45: ID 26 has matching white torso + MISMATCHED black shorts (must NOT stitch to 10);
+    # ID 25 at nearby position has white torso + blue shorts (MUST stitch to 10).
+    img2 = np.full((680, 1050, 3), (40, 145, 45), dtype=np.uint8)
+    img2[200:254, 100:140] = (30, 30, 220)
+    img2[254:300, 100:140] = (30, 30, 220)
+    # Candidate 26 at (425..465, 200..300) - mismatched dark shorts
+    img2[200:254, 425:465] = (232, 232, 228)
+    img2[254:300, 425:465] = (15, 15, 15)
+    # Candidate 25 at (480..520, 200..300) - matching white torso + blue shorts (delta_x = 8m <= 1.2 + 7.5*1.4 = 11.7m)
+    img2[200:254, 480:520] = (232, 232, 228)
+    img2[254:300, 480:520] = (200, 70, 35)
+
+    st.process_players(
+        img2,
+        _make_player_res([
+            (2, 2, 0.92, (100, 200, 140, 300)),
+            (26, 2, 0.92, (425, 200, 465, 300)),
+            (25, 2, 0.92, (480, 200, 520, 300)),
+        ]),
+        names,
+        45,
+    )
+    assert st._id_remap.get(25) == 10, f"Expected track 25 to stitch back to ID 10 at 1.4s, got remap={st._id_remap}"
+    assert st._id_remap.get(26) != 10 and 26 in st.player_positions, f"Expected shorts-mismatch track 26 to stay separate, got remap={st._id_remap}"
+
+
+def test_statistical_outlier_referee_protection():
+    """Lone dark-shirted referee misclassified as player among 8 bright players is gated to UNKNOWN; dark-kit teams stay intact."""
+    st = FootballAnalyticsState(fps=25.0, frame_width=1050, team_update_interval=1)
+    st.homography_matrix = np.diag([0.1, 0.1, 1.0]).astype(np.float64)
+    names = {1: "goalkeeper", 2: "player", 3: "referee"}
+
+    # Scenario A: 4 Red + 4 White + 1 lone dark outlier (id=165 tagged cls=2 player)
+    img_a = np.full((680, 1050, 3), (40, 145, 45), dtype=np.uint8)
+    for k in range(4):
+        x0 = 60 + k * 80
+        img_a[100:200, x0:x0 + 40] = (30, 30, 220)      # Red
+        img_a[250:350, x0:x0 + 40] = (232, 232, 228)    # White
+    img_a[420:520, 500:540] = (18, 18, 18)              # Lone black kit outlier
+
+    dets_a = []
+    for k in range(4):
+        x0 = 60 + k * 80
+        dets_a.append((10 + k, 2, 0.92, (x0, 100, x0 + 40, 200)))
+        dets_a.append((20 + k, 2, 0.92, (x0, 250, x0 + 40, 350)))
+    dets_a.append((165, 2, 0.85, (500, 420, 540, 520)))
+
+    for f in range(1, 6):
+        st.process_players(img_a, _make_player_res(dets_a), names, f)
+
+    assert st.player_roles[165] == "unknown", f"Lone dark outlier 165 leaked role={st.player_roles[165]}"
+    assert 165 not in st.player_teams, "Lone dark outlier 165 leaked into outfield player_teams"
+
+    # Scenario B: Legitimate 4 Dark-Navy vs 4 White team match -> dark team MUST remain classified as players
+    st_b = FootballAnalyticsState(fps=25.0, frame_width=1050, team_update_interval=1)
+    st_b.homography_matrix = np.diag([0.1, 0.1, 1.0]).astype(np.float64)
+    img_b = np.full((680, 1050, 3), (40, 145, 45), dtype=np.uint8)
+    dets_b = []
+    for k in range(4):
+        x0 = 60 + k * 80
+        img_b[100:200, x0:x0 + 40] = (20, 20, 24)
+        img_b[250:350, x0:x0 + 40] = (232, 232, 228)
+        dets_b.append((30 + k, 2, 0.92, (x0, 100, x0 + 40, 200)))
+        dets_b.append((40 + k, 2, 0.92, (x0, 250, x0 + 40, 350)))
+
+    for f in range(1, 6):
+        st_b.process_players(img_b, _make_player_res(dets_b), names, f)
+
+    for k in range(4):
+        assert st_b.player_roles[30 + k] == "player", f"Dark-kit team player {30+k} wrongly dropped: {st_b.player_roles[30+k]}"
+        assert (30 + k) in st_b.player_teams, f"Dark-kit team player {30+k} missing team label"
+
+
 def run_all():
     tests = [
         ("1.1 Poor keypoint spread rejected", test_poor_keypoint_spread_rejected),
@@ -226,6 +322,8 @@ def run_all():
         ("1.2b Calibration staleness & scene cut", test_calibration_staleness_and_scene_cut),
         ("1.3 Role flicker & UNKNOWN guard", test_role_flicker_and_unknown_ambiguity),
         ("1.4 Attack direction & half-time reversal", test_attack_direction_and_halftime_reversal),
+        ("1.5 Dual-zone extended 1.4s Re-ID stitch", test_dual_zone_extended_reid_stitch),
+        ("1.6 Statistical outlier referee guard", test_statistical_outlier_referee_protection),
     ]
     passed = 0
     failed = 0
