@@ -120,6 +120,7 @@
   <div class="controls">
     <label for="matchSelect" style="font-size:12px;color:var(--muted);">Match Clip:</label>
     <select id="matchSelect"></select>
+    <button id="btnDownloadReport" title="Download Markdown Coach Report">Download Report (.md)</button>
     <span id="metaBadge" class="badge">Loading...</span>
   </div>
 </header>
@@ -289,6 +290,7 @@ let syncingFromVideo = false;
 
 const els = {
   matchSelect: document.getElementById("matchSelect"),
+  btnDownloadReport: document.getElementById("btnDownloadReport"),
   metaBadge: document.getElementById("metaBadge"),
   video: document.getElementById("matchVideo"),
   noVideo: document.getElementById("noVideoNotice"),
@@ -833,6 +835,10 @@ async function init() {
   els.matchSelect.innerHTML = info.matches.map(m => `<option value="${m.id}">${m.id}</option>`).join("");
   if (info.default) els.matchSelect.value = info.default;
   els.matchSelect.onchange = () => loadMatch(els.matchSelect.value);
+  els.btnDownloadReport.onclick = () => {
+    const stem = els.matchSelect.value || info.default || "messi";
+    window.location.href = `/api/report?match=${encodeURIComponent(stem)}`;
+  };
   if (info.matches.length) await loadMatch(els.matchSelect.value || info.matches[0].id);
 }
 init();

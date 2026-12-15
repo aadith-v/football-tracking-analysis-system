@@ -210,6 +210,12 @@ def save_telemetry_json(
         json.dump(payload, fp)
     print(f"Saved telemetry: {telemetry_path} ({len(state.telemetry_frames)} frames)")
 
+    if tactical_engine is not None and tactical_bundle is not None:
+        report_path = tactical_engine.export_coach_match_report(
+            Path("outputs") / "milestone3", stem, payload["metadata"], player_summary, tactical_bundle
+        )
+        print(f"Saved coach match report: {report_path}")
+
     csv_path = telemetry_path.with_name(f"{stem}_player_stats.csv")
     if player_summary:
         with open(csv_path, "w", newline="", encoding="utf-8") as cfp:
@@ -635,7 +641,7 @@ def main():
                 else:
                     frames_since_pitch += 1
 
-                if cuda_available:
+                if cuda_available and need_pitch:
                     torch.cuda.synchronize()
                 t_k1 = time.perf_counter()
 

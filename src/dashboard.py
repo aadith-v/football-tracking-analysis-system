@@ -18,6 +18,8 @@ import threading
 from urllib.parse import parse_qs, urlparse
 import webbrowser
 
+from tactical_engine import build_coach_match_report_md
+
 
 OUTPUTS_DIR = Path(__file__).resolve().parents[1] / "outputs"
 TEMPLATE_PATH = Path(__file__).resolve().with_name("dashboard_template.html")
@@ -136,6 +138,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 data = json.load(fp)
             data["_video_url"] = f"/video/{stem}_analytics.mp4" if (OUTPUTS_DIR / f"{stem}_analytics.mp4").exists() else None
             self._send_json(data)
+            return
+
+        if path == "/api/report":
+            qs = parse_qs(parsed.query)
+            stem = Path(qs.get("match", [self.default_stem])[0]).name
+            tpath = OUTPUTS_DIR / f"{stem}_telemetry.json"
+            if not tpath.exists():
+                self._send_json({"error": f"Telemetry not found: {tpath}"}, status=404)
+                return
+            with open(tpath, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            md = build_coach_match_report_md(
+                stem,
+                data.get("metadata", {}),
+                (data.get("summary") or {}).get("player_stats", []),
+                (data.get("summary") or {}).get("tactical") or {},
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{stem}_coach_report.md"')
+            self.send_header("Content-Length", str(len(md)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(md)
             return
 
         if path.startswith("/video/"):

@@ -204,6 +204,11 @@ def draw_frame_analytics(
             )
 
     # 4. Players: ground ring + clean box + compact dark pill label
+    ctrl_id = (
+        tactical_out.association.player_id
+        if (tactical_out is not None and tactical_out.association.state == "CONTROLLED")
+        else None
+    )
     for p_info in players_data:
         tid = p_info["track_id"]
         x1, y1, x2, y2 = p_info["bbox"]
@@ -216,9 +221,22 @@ def draw_frame_analytics(
         team_id = -1 if is_gk else (-2 if is_ref else (-3 if is_unk else state.player_teams.get(tid)))
         box_color = TEAM_COLORS.get(team_id, UNASSIGNED_COLOR)
         is_target = tid == state.target_id
+        is_ctrl = ctrl_id is not None and tid == ctrl_id
 
         ew = max(12, (x2 - x1) // 2)
         eh = max(5, ew // 3)
+        if is_ctrl:
+            cv2.ellipse(
+                frame,
+                (fx, fy),
+                (ew + 5, eh + 3),
+                0,
+                0,
+                360,
+                (0, 235, 255),
+                max(2, box_thick),
+                lineType=cv2.LINE_AA,
+            )
         cv2.ellipse(
             frame,
             (fx, fy),
@@ -299,7 +317,7 @@ def draw_frame_analytics(
         line3 = f"{scene_txt} (PITCH OFF) | CMC: {cmc_txt} | Ball: {det_pct:.0f}%"
     else:
         line3 = f"{state.homography_status} | CMC: {cmc_txt} | Ball: {det_pct:.0f}%"
-    line4 = mode_label if mode_label is not None else "[H] Heatmap  [K] KP Labels  [P] Pause  [ESC] Quit"
+    line4 = mode_label if mode_label is not None else "[H] Heatmap  [S] Shape  [K] KP Labels  [P] Pause  [ESC] Quit"
 
     hud_font = scale * 0.82
     cv2.putText(frame, line1, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, hud_font, (240, 248, 255), text_thick, cv2.LINE_AA)
@@ -330,13 +348,29 @@ def draw_frame_analytics(
             hm_grid = state.pitch_heatmap
 
     if hm_grid is not None:
-        max_val = float(hm_grid.max())
-        if max_val > 0.15:
-            norm = np.clip((hm_grid / max(max_val, 1.5)) * 255.0, 0, 255).astype(np.uint8)
-            heat_big = cv2.resize(norm, (1050, 680), interpolation=cv2.INTER_LINEAR)
-            heat_color = cv2.applyColorMap(heat_big, cv2.COLORMAP_JET)
-            mask = heat_big > 22
-            pitch_canvas[mask] = ((pitch_canvas[mask].astype(np.uint16) + heat_color[mask].astype(np.uint16)) >> 1).astype(np.uint8)
+        hm_s = cv2.GaussianBlur(hm_grid.astype(np.float32), (3, 3), 0.9)
+        max_val = float(hm_s.max())
+        if max_val > 0.12:
+            norm = np.clip(np.sqrt(hm_s / max(max_val, 1.2)) * 255.0, 0, 255).astype(np.uint8)
+            # Build smoothed glow at compact 1/4 pitch size then integer-blend only inside active ROI
+            rw, rh = 262, 170
+            heat_sm = cv2.resize(norm, (rw, rh), interpolation=cv2.INTER_LINEAR)
+            nz_y, nz_x = np.nonzero(heat_sm > 34)
+            if nz_y.size > 0:
+                sx1, sx2 = max(0, int(nz_x.min()) - 1), min(rw, int(nz_x.max()) + 2)
+                sy1, sy2 = max(0, int(nz_y.min()) - 1), min(rh, int(nz_y.max()) + 2)
+                dx1 = int(sx1 * 1050 / rw)
+                dy1 = int(sy1 * 680 / rh)
+                dx2 = min(1050, int(sx2 * 1050 / rw) + 1)
+                dy2 = min(680, int(sy2 * 680 / rh) + 1)
+                if dx2 > dx1 and dy2 > dy1:
+                    sub_norm = heat_sm[sy1:sy2, sx1:sx2]
+                    sub_color = cv2.applyColorMap(sub_norm, cv2.COLORMAP_INFERNO)
+                    alpha_sm = np.clip((sub_norm.astype(np.int32) - 34) * 158 // 221, 0, 158).astype(np.uint8)
+                    fg_roi = cv2.resize(sub_color, (dx2 - dx1, dy2 - dy1), interpolation=cv2.INTER_LINEAR).astype(np.uint16)
+                    a_roi = cv2.resize(alpha_sm, (dx2 - dx1, dy2 - dy1), interpolation=cv2.INTER_LINEAR).astype(np.uint16)[:, :, None]
+                    bg_roi = pitch_canvas[dy1:dy2, dx1:dx2].astype(np.uint16)
+                    pitch_canvas[dy1:dy2, dx1:dx2] = ((bg_roi * (256 - a_roi) + fg_roi * a_roi) >> 8).astype(np.uint8)
 
     # Draw pitch-space ground ball trail & optional Team Shape hulls/centroids on Mini-Pitch
     if show_team_shape and tactical_out is not None:
@@ -384,6 +418,8 @@ def draw_frame_analytics(
         dot_color = TEAM_COLORS.get(team_id, (0, 200, 255))
         if tid == state.target_id:
             cv2.circle(pitch_canvas, (draw_x, draw_y), 12, TARGET_RING_COLOR, 2, lineType=cv2.LINE_AA)
+        elif ctrl_id is not None and tid == ctrl_id:
+            cv2.circle(pitch_canvas, (draw_x, draw_y), 11, (0, 235, 255), 2, lineType=cv2.LINE_AA)
         cv2.circle(pitch_canvas, (draw_x, draw_y), 8, dot_color, -1, lineType=cv2.LINE_AA)
         cv2.circle(pitch_canvas, (draw_x, draw_y), 8, (255, 255, 255), 1, lineType=cv2.LINE_AA)
         cv2.putText(

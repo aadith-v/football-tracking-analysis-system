@@ -14,8 +14,10 @@ from formation import FormationEstimator  # noqa: E402
 from pass_detection import PassDetector, PassNetworkBuilder  # noqa: E402
 from player_roles import PlayerRoleProfiler  # noqa: E402
 from possession import BallPlayerAssociator, PossessionEstimator  # noqa: E402
+from tactical_engine import build_coach_match_report_md  # noqa: E402
 from tactical_states import TacticalStateEstimator  # noqa: E402
 from team_shape import TeamShapeAnalyzer  # noqa: E402
+from visualizer import draw_frame_analytics  # noqa: E402
 
 
 def _ball(f, fps, xy, conf=0.85, status="DETECTED", miss=0):
@@ -258,10 +260,58 @@ def test_dashboard_http_routes():
     assert dashboard.TEMPLATE_PATH.exists(), "dashboard_template.html missing"
     html = dashboard.TEMPLATE_PATH.read_text(encoding="utf-8")
     assert "FOOTBALL" in html and "Tactical Shape" in html and "/api/telemetry" in html
+    assert "/api/report" in html and "btnDownloadReport" in html and "btnHeatToggle" in html
     matches = dashboard._discover_matches(dashboard.OUTPUTS_DIR)
     assert isinstance(matches, list)
     # Test JSON / video response helpers cleanly without requiring sandbox-blocked socket bind
     assert callable(dashboard.create_server)
+
+
+def test_coach_report_and_smoothed_heatmap_render():
+    import numpy as np
+    from analytics import FootballAnalyticsState
+
+    md = build_coach_match_report_md(
+        "clip_test",
+        {
+            "video": "videos/clip_test.mp4",
+            "width": 1920,
+            "height": 1080,
+            "source_fps": 30.0,
+            "total_frames": 210,
+            "processing_fps": 7.5,
+            "ball_detected_frames": 140,
+            "homography_valid_pct": 98.5,
+            "cmc_reliable_pct": 99.0,
+            "unique_player_ids": 22,
+            "attack_dir_team_a": 1,
+            "attack_dir_evidence": "left_gk_anchor",
+        },
+        [{"track_id": 10, "team": "Team A", "role": "player", "active_time_s": 6.2, "distance_m": 24.5, "avg_speed_kmh": 14.2, "max_speed_kmh": 27.1, "left_third_pct": 20.0, "mid_third_pct": 60.0, "right_third_pct": 20.0}],
+        {
+            "possession_summary": {"team_a_pct": 55.0, "team_b_pct": 30.0, "contested_pct": 5.0, "loose_pct": 5.0, "unknown_pct": 5.0, "team_a_duration_s": 3.85, "team_b_duration_s": 2.1, "contested_duration_s": 0.35, "loose_duration_s": 0.35, "unknown_duration_s": 0.35, "sequence_count": 3, "avg_sequence_duration_s": 2.1, "longest_sequence_duration_s": 3.85},
+            "pass_events": [{"event_id": "PASS_001", "start_time_s": 1.0, "end_time_s": 1.5, "team": "Team A", "passer_id": 10, "receiver_id": 8, "distance_m": 12.4, "ball_coverage_ratio": 0.8, "confidence": 0.82, "classification": "COMPLETED_PASS"}],
+            "team_shape_summary": {"team_a": {"avg_width_m": 32.0, "avg_length_m": 24.0, "avg_hull_area_m2": 510.0, "avg_players_visible": 7.0}, "team_b": {}, "avg_inter_team_centroid_dist_m": 9.2},
+            "formation_timeline": [],
+        },
+    )
+    assert "Coach Match Analytics Report" in md and "Short Highlight Clip" in md and "PASS_001" in md
+
+    st = FootballAnalyticsState(fps=30.0, frame_width=1280)
+    st.pitch_heatmap[4:8, 6:12] = 12.0
+    st.player_teams[10] = 0
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    pitch_img = draw_frame_analytics(
+        frame=frame,
+        state=st,
+        players_data=[{"track_id": 10, "bbox": (200, 200, 240, 300), "foot": (220, 300), "label": "player", "speed_kmh": 15.0}],
+        pitch_players=[(400, 300, 10, 0)],
+        pitch_ball=(410, 305),
+        ball_state=None,
+        show_heatmap=True,
+        heatmap_mode="all",
+    )
+    assert pitch_img.shape[1] == 1050 and pitch_img.dtype == np.uint8
 
 
 def run_all():
@@ -273,6 +323,7 @@ def run_all():
         ("Ph7. Tactical states & hysteresis", test_tactical_states_and_hysteresis),
         ("Ph8. Player role profiling & duration/dir guards", test_player_role_profiler_caution),
         ("Ph9. Coach Dashboard template & APIs", test_dashboard_http_routes),
+        ("Ph10. Coach Report & smoothed heatmap render", test_coach_report_and_smoothed_heatmap_render),
     ]
     passed = 0
     failed = 0

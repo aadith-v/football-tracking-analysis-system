@@ -23,10 +23,11 @@ An end-to-end Computer Vision and Football Analytics system built with Python, O
 - **Tactical States & Player Roles (`src/tactical_states.py`, `src/player_roles.py`)**: Rule-based temporal tactical state machine and duration/orientation-guarded player role profiling.
   > *Note: Possession, pass detection, formations, tactical states, and player role profiling are verified on deterministic unit suites and short highlight clips, and remain experimental pending full-match ground-truth validation.*
 
-### 4. Interactive Coach Analytics Dashboard (`src/dashboard.py`, `src/dashboard_template.html`)
+### 4. Interactive Coach Analytics Dashboard & Match Reports (`src/dashboard.py`, `src/dashboard_template.html`)
 - Synchronized match video player + interactive 2D tactical pitch canvas.
-- Toggleable **Team Shape Hulls**, **Selected Player Trajectory**, and cumulative **Spatial Heatmap** overlay (`Heatmap` button).
+- Toggleable **Team Shape Hulls**, **Selected Player Trajectory**, cumulative **Spatial Heatmap** overlay (`Heatmap` button), and one-click **Download Report (.md)** (`/api/report`) backed by automated Coach Match Report generation (`src/tactical_engine.py` -> `outputs/milestone3/*_match_report.md`).
 - Four analytical tabs: **Match Overview**, **Player Performance**, **Tactical Shape & States**, and **Possession & Passing**.
+- Gaussian-smoothed `COLORMAP_INFERNO` Mini-Pitch heatmaps with proportional ROI alpha blending and gold ball-controller rings on both video and 2D pitch windows (`src/visualizer.py`).
 
 ---
 
@@ -53,19 +54,19 @@ tests/
   test_milestone2_analytics.py  # 2 tests
   test_milestone2_validation.py # 13 tests
   test_milestone3_phase1.py     # 8 tests
-  test_milestone3_tactical.py   # 7 tests
+  test_milestone3_tactical.py   # 8 tests
 ```
 
 ---
 
 ## Measured Benchmarks (NVIDIA RTX 3050 4GB Laptop GPU, CUDA FP16)
 
-| Clip | Resolution & Source FPS | Processing Speed (Option B) | Ball Detection Coverage | Homography Valid Frames | Track Fragments Stitched |
+| Clip | Resolution & Source FPS | Latest Measured Speed (Option B) | Ball Detection Coverage | Homography Valid Frames | Track Fragments Stitched |
 |---|---|---|---|---|---|
-| `videos/messi.mp4` | 3840x2160 @ 50 FPS (350 frames) | 6.28 FPS (avg 159.28 ms/frame) | 65.43% (229/350) | 99.7% | 4 |
-| `videos/NeymarFoul.mp4` | 1920x1080 @ 30 FPS (234 frames) | 6.28 FPS (avg 159.13 ms/frame) | 76.92% (180/234) | 100.0% | 13 |
+| `videos/messi.mp4` | 3840x2160 @ 50 FPS (350 frames) | 4.59 FPS under full-suite load (~5.7–6.3 FPS isolated; 217.78 ms/frame) | 65.43% (229/350) | 99.7% | 4 |
+| `videos/NeymarFoul.mp4` | 1920x1080 @ 30 FPS (234 frames) | 5.09 FPS under full-suite load (~5.6–6.3 FPS isolated; 196.30 ms/frame) | 76.92% (180/234) | 100.0% | 13 |
 
-*Note: AI inference runs offline at ~6.28 FPS and exports full-resolution annotated match and mini-pitch videos at their exact original source frame rates (50 FPS and 30 FPS) for smooth 1x replay.*
+*Note: AI inference runs offline at ~4.6–6.3 FPS (isolated 1080p frame rendering measured at 7.06 ms/frame) and exports full-resolution annotated match and mini-pitch videos at their exact original source frame rates (50 FPS and 30 FPS) for smooth 1x replay.*
 
 ---
 
@@ -84,7 +85,7 @@ Outputs are written to `outputs/` (`*_analytics.mp4`, `*_minipitch.mp4`, `*_tele
 ```
 Then open `http://127.0.0.1:8501/` in your browser.
 
-### 3. Run All 39 Automated Tests (5 Suites)
+### 3. Run All 40 Automated Tests (5 Suites)
 ```powershell
 .\venv\Scripts\python.exe tests\test_camera_motion.py
 .\venv\Scripts\python.exe tests\test_milestone2_analytics.py

@@ -293,3 +293,151 @@ class TacticalIntelligenceEngine:
         # 6. Player role profiles CSV
         prof_cols = ["track_id", "team", "detected_role", "likely_profile", "confidence", "observation_frames", "observation_s", "mean_pitch_xy", "evidence"]
         _write_csv("player_role_profiles.csv", summary_bundle["player_role_profiles"], prof_cols)
+
+    def export_coach_match_report(
+        self,
+        out_dir: Path,
+        video_stem: str,
+        metadata: dict[str, Any],
+        player_stats: list[dict[str, Any]],
+        summary_bundle: dict[str, Any],
+    ) -> Path:
+        """Write an explainable Markdown coach match report strictly from measured telemetry."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        md = build_coach_match_report_md(video_stem, metadata, player_stats, summary_bundle)
+        out_path = out_dir / f"{video_stem}_match_report.md"
+        out_path.write_text(md, encoding="utf-8")
+        (out_dir / "match_report.md").write_text(md, encoding="utf-8")
+        return out_path
+
+
+def build_coach_match_report_md(
+    video_stem: str,
+    metadata: dict[str, Any],
+    player_stats: list[dict[str, Any]],
+    summary_bundle: dict[str, Any],
+) -> str:
+    """Render a coach-readable Markdown match summary using strictly observed telemetry."""
+    fps = float(metadata.get("source_fps", 30.0) or 30.0)
+    total_frames = int(metadata.get("total_frames", 0) or 0)
+    dur_s = total_frames / fps if fps > 0 else 0.0
+    ball_det = int(metadata.get("ball_detected_frames", 0) or 0)
+    ball_cov = (100.0 * ball_det / total_frames) if total_frames > 0 else 0.0
+    da = int(metadata.get("attack_dir_team_a", 0) or 0)
+    dir_txt = (
+        "Team A Left-to-Right / Team B Right-to-Left"
+        if da == 1
+        else ("Team A Right-to-Left / Team B Left-to-Right" if da == -1 else "UNKNOWN (insufficient wide pitch/goal evidence)")
+    )
+
+    lines = [
+        f"# Coach Match Analytics Report — `{video_stem}`",
+        "",
+        "## 1. Clip Metadata & Telemetry Reliability",
+        f"- **Source Video**: `{metadata.get('video', video_stem)}` ({metadata.get('width', '?')}x{metadata.get('height', '?')} @ {fps:.2f} FPS, {total_frames} frames, **{dur_s:.2f} s**)",
+        f"- **Processing Mode**: `{metadata.get('mode', 'full_accuracy')}` ({metadata.get('processing_fps', 0)} FPS AI pipeline -> {fps:.2f} FPS normal-speed export)",
+        f"- **Ball Detection Coverage**: **{ball_cov:.1f}%** ({ball_det}/{total_frames} frames confirmed detections)",
+        f"- **Valid Homography Frames**: **{metadata.get('homography_valid_pct', 0)}%** | **CMC Reliable**: **{metadata.get('cmc_reliable_pct', 0)}%**",
+        f"- **Unique Canonical Tracked IDs**: `{metadata.get('unique_player_ids', len(player_stats))}`",
+        f"- **Attacking Direction**: {dir_txt} (`{metadata.get('attack_dir_evidence', 'N/A')}`)",
+    ]
+    if dur_s < 15.0:
+        lines.extend(
+            [
+                "",
+                "> **Caution (Short Highlight Clip)**: Clip duration is under 15 seconds. Tactical formations, tactical states, and role profiles require longer continuous play and should be treated as experimental.",
+            ]
+        )
+
+    poss = summary_bundle.get("possession_summary") or {}
+    lines.extend(
+        [
+            "",
+            "## 2. Possession Summary (Explicit Unknown Accounting)",
+            "| State | Share (%) | Duration (s) |",
+            "|---|---|---|",
+            f"| Team A | {poss.get('team_a_pct', 0)}% | {poss.get('team_a_duration_s', 0)} s |",
+            f"| Team B | {poss.get('team_b_pct', 0)}% | {poss.get('team_b_duration_s', 0)} s |",
+            f"| Contested | {poss.get('contested_pct', 0)}% | {poss.get('contested_duration_s', 0)} s |",
+            f"| Loose | {poss.get('loose_pct', 0)}% | {poss.get('loose_duration_s', 0)} s |",
+            f"| Unknown | {poss.get('unknown_pct', 0)}% | {poss.get('unknown_duration_s', 0)} s |",
+            f"- **Possession Sequences**: {poss.get('sequence_count', 0)} (avg {poss.get('avg_sequence_duration_s', 0)} s, longest {poss.get('longest_sequence_duration_s', 0)} s)",
+        ]
+    )
+
+    passes = summary_bundle.get("pass_events") or []
+    lines.extend(["", f"## 3. Detected Pass Events ({len(passes)} total)"])
+    if passes:
+        lines.extend(
+            [
+                "| Event | Time (s) | Team | Transition | Distance (m) | Ball Cov | Confidence | Class |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for ev in passes[:15]:
+            dist_s = f"{ev['distance_m']:.1f}" if ev.get("distance_m") is not None else "-"
+            cov_s = f"{round(float(ev.get('ball_coverage_ratio', 0.0)) * 100)}%"
+            conf_s = f"{round(float(ev.get('confidence', 0.0)) * 100)}%"
+            p_id = ev.get("passer_id") if ev.get("passer_id") is not None else "?"
+            r_id = ev.get("receiver_id") if ev.get("receiver_id") is not None else "?"
+            lines.append(
+                f"| {ev.get('event_id')} | {ev.get('start_time_s')}->{ev.get('end_time_s')} | {ev.get('team')} | #{p_id} -> #{r_id} | {dist_s} | {cov_s} | {conf_s} | {ev.get('classification')} |"
+            )
+    else:
+        lines.append("- No valid pass transitions observed in this clip.")
+
+    shp = summary_bundle.get("team_shape_summary") or {}
+    sa = shp.get("team_a") or {}
+    sb = shp.get("team_b") or {}
+    lines.extend(
+        [
+            "",
+            "## 4. Team Shape & Formation",
+            f"- **Team A Outfield Shape**: width={sa.get('avg_width_m', 'N/A')} m, length={sa.get('avg_length_m', 'N/A')} m, hull_area={sa.get('avg_hull_area_m2', 'N/A')} m^2 (avg {sa.get('avg_players_visible', 0)} outfielders)",
+            f"- **Team B Outfield Shape**: width={sb.get('avg_width_m', 'N/A')} m, length={sb.get('avg_length_m', 'N/A')} m, hull_area={sb.get('avg_hull_area_m2', 'N/A')} m^2 (avg {sb.get('avg_players_visible', 0)} outfielders)",
+            f"- **Mean Inter-Team Centroid Separation**: {shp.get('avg_inter_team_centroid_dist_m', 'N/A')} m",
+        ]
+    )
+    forms = [f for f in (summary_bundle.get("formation_timeline") or []) if f.get("formation") != "UNKNOWN"]
+    if forms:
+        seen_f: set[tuple[str, str]] = set()
+        form_parts = []
+        for f in forms:
+            key_f = (str(f["team"]), str(f["formation"]))
+            if key_f not in seen_f:
+                seen_f.add(key_f)
+                form_parts.append(f"{f['team']}: {f['formation']} ({round(f['confidence']*100)}%)")
+        lines.append(f"- **Formation Estimates**: {', '.join(form_parts[:4])}")
+    else:
+        lines.append("- **Formation Estimates**: `UNKNOWN` (insufficient visible outfielders or unknown attack orientation)")
+
+    outfield = [p for p in player_stats if p.get("role") == "player"]
+    lines.extend(["", "## 5. Top-5 Calibrated Player Movement Leaders (Outfield)"])
+    if outfield:
+        lines.extend(
+            [
+                "| Track | Team | Active (s) | Distance (m) | Avg Speed (km/h) | Max Speed (km/h) | Spatial L/M/R (%) |",
+                "|---|---|---|---|---|---|---|",
+            ]
+        )
+        for p in sorted(outfield, key=lambda r: float(r.get("distance_m", 0.0)), reverse=True)[:5]:
+            l_p = p.get("left_third_pct", p.get("def_third_pct", 0))
+            m_p = p.get("mid_third_pct", 0)
+            r_p = p.get("right_third_pct", p.get("att_third_pct", 0))
+            lines.append(
+                f"| #{p.get('track_id')} | {p.get('team')} | {p.get('active_time_s', '-')} | {p.get('distance_m', 0)} | {p.get('avg_speed_kmh', 0)} | {p.get('max_speed_kmh', 0)} | {l_p}/{m_p}/{r_p}% |"
+            )
+
+    role_counts: dict[str, int] = {}
+    for p in player_stats:
+        role_k = str(p.get("role", "unknown"))
+        role_counts[role_k] = role_counts.get(role_k, 0) + 1
+    lines.extend(
+        [
+            "",
+            "## 6. Entity Role Breakdown",
+            "- " + ", ".join(f"`{k}`: {v}" for k, v in sorted(role_counts.items())),
+            "",
+        ]
+    )
+    return "\n".join(lines)
